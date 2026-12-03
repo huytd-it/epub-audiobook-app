@@ -2153,18 +2153,6 @@ async def _install_results(
                 result["publish_status"] = "enqueue_failed"
                 result["publish_error"] = automation.get("error")
 
-    if installed_timelines and not installed_audio:
-        # Timeline-only backfill (bổ sung sidecar cho audio đã có): patches đang
-        # waiting_timeline có thể chạy tiếp mà không cần treo lại audio nữa.
-        def _reconcile():
-            from app.patch_publishing import reconcile_patch_automation
-            with app_db.connect(settings.db_path) as conn:
-                return reconcile_patch_automation(conn, book_id=book_id)
-        try:
-            await asyncio.to_thread(_reconcile)
-        except Exception:
-            logger.exception("automation reconcile failed after timeline backfill for book %s", book_id)
-
     statuses = [r.get("publish_status") for r in results if r.get("status") == "ok"]
     return {
         "ok": True,

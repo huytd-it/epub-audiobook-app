@@ -337,3 +337,61 @@ def test_preflight_allows_empty_chapters_sidecar(tmp_path, monkeypatch):
 
     result = evaluate_patch_preflight(conn, 1)
     assert result["state"] == "ready", result
+
+
+def test_saving_config_never_enqueues_jobs(client, monkeypatch):
+    """Lưu cấu hình từng tự quét mọi patch có audio và nhét vào queue, kể cả job đã hủy."""
+    c, book_id = client
+    enqueued = []
+    monkeypatch.setattr(
+        "app.patch_publishing.enqueue_patch_video",
+        lambda conn, patch_id, **kwargs: enqueued.append(patch_id) or {"state": "queued"},
+    )
+    audio = Path(settings.data_root) / "a.wav"
+    audio.write_bytes(_wav_bytes())
+    with db.connect(settings.db_path) as conn:
+        conn.execute("UPDATE patch SET status='done', audio_path=? WHERE id=41", (str(audio),))
+        conn.execute("UPDATE book SET auto_create_video=1, auto_upload_youtube=0 WHERE id=?", (book_id,))
+        conn.commit()
+
+    responses = [
+        c.post(f"/books/{book_id}/video-config", json={"codec": "libx264", "quality": 23}),
+        c.post(f"/books/{book_id}/youtube-settings", json={"auto_create_video": True}),
+        c.post("/production-settings/bulk-apply", json={
+            "group": "video", "book_ids": [book_id], "mode": "inherit"}),
+    ]
+
+    assert [r.status_code for r in responses] == [200, 200, 200]
+    assert enqueued == []
+
+
+def test_reconcile_does_not_upload_ready_video_when_auto_upload_off(tmp_path, monkeypatch):
+    conn = db.connect(str(tmp_path / "off.db"))
+    db.init_schema(conn)
+    monkeypatch.setattr(settings, "data_root", str(tmp_path))
+    book_id = conn.execute(
+        "INSERT INTO book (title, original_filename, epub_path, patch_size, status, "
+        "auto_create_video, auto_upload_youtube, created_at, updated_at) "
+        "VALUES ('B', 'b.epub', 'b.epub', 1, 'ready', 1, 0, ?, ?)", (NOW, NOW),
+    ).lastrowid
+    audio = tmp_path / "a.wav"
+    audio.write_bytes(_wav_bytes())
+    video = tmp_path / "v.mp4"
+    video.write_bytes(b"media")
+    conn.execute(
+        "INSERT INTO patch (id, book_id, patch_index, chapter_start, chapter_end, status, audio_path, created_at, updated_at) "
+        "VALUES (1, ?, 0, 0, 0, 'done', ?, ?, ?)", (book_id, str(audio), NOW, NOW),
+    )
+    conn.execute(
+        """INSERT INTO patch_pipeline (patch_id, stage, video_status, video_path,
+           config_snapshot, media_snapshot, created_at, updated_at)
+           VALUES (1, 'upload', 'done', ?, '{}', '{}', ?, ?)""", (str(video), NOW, NOW),
+    )
+    conn.commit()
+
+    stats = reconcile_patch_automation(conn, book_id=book_id)
+
+    assert stats["enqueued_upload"] == 0
+    assert stats["skipped"] == 1
+    assert conn.execute("SELECT COUNT(*) FROM youtube_uploads").fetchone()[0] == 0
+    assert conn.execute("SELECT COUNT(*) FROM job").fetchone()[0] == 0

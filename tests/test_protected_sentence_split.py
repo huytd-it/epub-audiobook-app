@@ -59,9 +59,19 @@ def test_chunking_keeps_abbreviation_intact_when_paragraph_is_long():
 @pytest.mark.parametrize("separator", [" ", "\n"])
 def test_bracket_items_after_intro_are_standalone(max_chars, separator):
     text = f"Menu.{separator}[Bắt đầu] [Tiếp tục] [Thoát]. Xong."
-    assert split_into_tts_chunks(text, max_chars=max_chars) == [
+    # min_words=0: kiểm tra tầng tách mục, trước bước gộp chunk ngắn.
+    assert split_into_tts_chunks(text, max_chars=max_chars, min_words=0) == [
         "Menu.", "[Bắt đầu].", "[Tiếp tục].", "[Thoát].", "Xong.",
     ]
+
+
+def test_short_bracket_items_merge_by_default():
+    """Mục "[...]" ngắn hơn 10 từ không còn đứng riêng — gộp để TTS không lỗi
+    với chunk 1-2 từ."""
+    text = "Menu. [Bắt đầu] [Tiếp tục] [Thoát]. Xong."
+    chunks = split_into_tts_chunks(text, max_chars=400)
+
+    assert chunks == ["Menu. [Bắt đầu]. [Tiếp tục]. [Thoát]. Xong."]
 
 
 def test_short_prose_with_inline_brackets_stays_packed():

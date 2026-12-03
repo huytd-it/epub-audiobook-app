@@ -11,14 +11,9 @@ renders with exactly what this endpoint reports.
 """
 from __future__ import annotations
 
-import asyncio
-import logging
-
 from fastapi import APIRouter, HTTPException, Request
 
-from app import db as app_db
 from app import repository
-from app.config import settings
 from app.deps import locked_conn
 from app.production_defaults import (GROUPS, get_effective_audio_config,
                                      get_effective_branding_config,
@@ -33,7 +28,6 @@ from app.production_defaults import (GROUPS, get_effective_audio_config,
                                      save_book_branding_config)
 
 router = APIRouter()
-logger = logging.getLogger(__name__)
 
 
 def invalidate_branding_artifacts(conn, book_id: int) -> list[int]:
@@ -222,16 +216,4 @@ async def bulk_apply_production_settings(request: Request):
                 conn.commit()
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
-
-    if group == "video" and result["updated"]:
-        # Same as the per-book save: a now-valid video config lets waiting patches run.
-        def _reconcile():
-            from app.patch_publishing import reconcile_patch_automation
-            with app_db.connect(settings.db_path) as conn:
-                for book_id in result["updated"]:
-                    reconcile_patch_automation(conn, book_id=book_id)
-        try:
-            await asyncio.to_thread(_reconcile)
-        except Exception:
-            logger.exception("automation reconcile failed after bulk video-config apply")
     return result

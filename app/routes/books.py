@@ -337,17 +337,8 @@ async def save_video_config(request: Request, book_id: int):
         book = repository.get_book(conn, book_id)
         if book is None:
             raise HTTPException(status_code=404, detail="book not found")
+        # Lưu cấu hình KHÔNG xếp job: patch cũ chỉ vào queue khi người dùng bấm.
         result = save_book_video_config(conn, book_id, validated)
-
-    # Cấu hình video giờ hợp lệ => các patch đang waiting_config có thể chạy tiếp.
-    def _reconcile():
-        from app.patch_publishing import reconcile_patch_automation
-        with app_db.connect(settings.db_path) as conn:
-            return reconcile_patch_automation(conn, book_id=book_id)
-    try:
-        await asyncio.to_thread(_reconcile)
-    except Exception:
-        logger.exception("automation reconcile failed after video-config save for book %s", book_id)
     return result
 
 
@@ -429,16 +420,6 @@ async def update_youtube_settings(request: Request, book_id: int):
         result["auto_create_video"] = bool(book.auto_create_video)
         result["auto_upload_youtube"] = bool(book.auto_upload_youtube)
         result["youtube_account_id"] = book.youtube_account_id
-    if flags:
-        # Cấu hình giờ hợp lệ => chạy reconcile cho các patch đang chờ config.
-        def _reconcile():
-            from app.patch_publishing import reconcile_patch_automation
-            with app_db.connect(settings.db_path) as conn:
-                return reconcile_patch_automation(conn, book_id=book_id)
-        try:
-            await asyncio.to_thread(_reconcile)
-        except Exception:
-            logger.exception("automation reconcile failed after youtube-settings save for book %s", book_id)
     return result
 
 

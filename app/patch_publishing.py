@@ -705,7 +705,8 @@ def reconcile_patch_automation(conn: sqlite3.Connection, *,
                                request_policy: dict | None = None) -> dict:
     """Đồng bộ tự động hoá cho mọi patch có audio: patch chưa render -> enqueue
     patch_video (snapshot hiện tại), đã có video hợp lệ nhưng chưa upload -> chạy
-    publish stage + enqueue youtube_upload. Chạy lúc khởi động và sau khi sửa config.
+    publish stage + enqueue youtube_upload. Chỉ chạy lúc khởi động (khi tắt
+    clean_start_on_startup) — lưu cấu hình không được gọi hàm này.
 
     Mỗi patch nằm trong try/except riêng — một patch lỗi không chặn phần còn lại."""
     where, params = "WHERE p.status='done'", []
@@ -776,6 +777,8 @@ def continue_patch_automation(conn: sqlite3.Connection, patch_id: int, *, book_i
                    and pipeline.get("video_path")
                    and Path(pipeline["video_path"]).is_file())
     if video_ready and not upload_id:
+        if not result["policy"]["auto_upload_youtube"]:
+            return {"outcome": "skipped", "reason": "auto_upload_off"}
         # Đã có video hợp lệ trên đĩa — chỉ thiếu bước upload. run_patch_publish_stage
         # không render lại khi video_status='done' (chỉ resolve metadata + tạo row).
         run_patch_publish_stage(conn, patch_id)

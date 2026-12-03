@@ -226,11 +226,88 @@ def _kind_for(piece: str, *, in_bracket_block: bool = False) -> str:
     return "dialogue" if _is_dialogue_item(piece, in_bracket_block=in_bracket_block) else "narration"
 
 
+# Số từ tối thiểu của một chunk. Nhiều engine TTS (VoxCPM, ZeroTTS, edge-tts)
+# trả lỗi hoặc audio rỗng khi nhận một mẩu quá ngắn kiểu "Ừ." / "Hả?" — nhất là
+# lời thoại 1-2 từ vốn luôn đứng chunk riêng. Mẩu dưới ngưỡng được gộp vào chunk
+# kề bên; khi chunk kề đã đầy tới max_chars thì mẩu 1-2 từ bị bỏ, còn mẩu 3-9 từ
+# được giữ (xoá cả một câu sẽ mất nội dung, mà TTS vẫn đọc). Nếu max_chars nhỏ
+# tới mức cả cụm đều ngắn thì giữ nguyên thay vì bỏ sạch nội dung.
+MIN_CHUNK_WORDS = 10
+
 # Thứ tự ưu tiên điểm cắt khi buộc phải chia một câu/một lượt thoại dài hơn
 # max_chars: kết câu trước, rồi dấu mệnh đề, phẩy, cuối cùng mới tới khoảng trắng.
 # Cắt ở dấu chấm cho TTS nghỉ đúng chỗ và giữ ranh giới câu; cắt ở phẩy giữa câu
 # chỉ là phương án chót trước khi cắt cứng giữa từ.
 _HARD_BREAK_LAYERS = (".!?\u2026", ";:", ",", " \t\n\r")
+
+
+def _count_words(text: str) -> int:
+    """Số token có chữ/số — dấu câu đứng riêng không tính là một từ.
+
+    Dùng để so với MIN_CHUNK_WORDS: "Ừ." / "..." / "[A]." đều rất ngắn nhưng
+    chỉ mẩu có chữ mới cần được TTS đọc thành tiếng.
+    """
+    return sum(1 for token in text.split() if any(ch.isalnum() for ch in token))
+
+
+def _merge_short_chunks(
+    chunks: list[tuple[str, str]], max_chars: int, min_words: int = MIN_CHUNK_WORDS,
+) -> list[tuple[str, str]]:
+    """Gộp các chunk dưới ``min_words`` từ vào chunk kề bên.
+
+    Ưu tiên chunk cùng ``kind`` (giữ đúng giọng đọc hội thoại/tường thuật), rồi
+    mới tới chunk khác loại. Chỉ gộp khi tổng vẫn <= ``max_chars``: giới hạn độ
+    dài là ràng buộc cứng của backend TTS. Khi không gộp được, mẩu 1-2 từ bị bỏ
+    nếu chunk kề đã đủ ``min_words`` từ để tự đứng vững (đây đúng là đầu vào làm
+    engine trả lỗi/audio rỗng); mẩu 3-9 từ, hoặc trường hợp cả cụm đều ngắn vì
+    ``max_chars`` quá nhỏ, được giữ để không mất nội dung.
+
+    Sửa tại chỗ trên bản sao và chạy tới khi ổn định: gộp xong một mẩu có thể
+    vẫn còn dưới ngưỡng và cần gộp tiếp.
+    """
+    merged = list(chunks)
+    i = 0
+    while i < len(merged) and len(merged) > 1:
+        text, kind = merged[i]
+        if _count_words(text) >= min_words:
+            i += 1
+            continue
+
+        prev_index, next_index = i - 1, i + 1
+        # Cùng kind trước (giữ giọng đọc), trong cùng nhóm thì chunk trước
+        # rồi chunk sau — đúng thứ tự người dùng mong đợi khi đọc liền mạch.
+        targets = [index for index in (prev_index, next_index) if 0 <= index < len(merged)]
+        targets.sort(key=lambda index: (merged[index][1] != kind, index != prev_index))
+        target = next(
+            (index for index in targets
+             if len(merged[index][0]) + 1 + len(text) <= max_chars),
+            None,
+        )
+        if target is None:
+            # Chỉ bỏ mẩu 1-2 từ khi có ít nhất một chunk kề đã đủ ``min_words``
+            # từ để tự đứng vững. Nếu cả hai bên cũng đang ngắn (max_chars quá
+            # nhỏ để chứa nổi ``min_words`` từ), giữ nguyên nội dung: bỏ đi sẽ
+            # mất chữ mà vẫn không đạt được ngưỡng.
+            neighbours = [merged[index][0] for index in (prev_index, next_index)
+                          if 0 <= index < len(merged)]
+            if _count_words(text) <= 2 and any(
+                _count_words(neighbour) >= min_words for neighbour in neighbours
+            ):
+                del merged[i]
+                continue
+            i += 1
+            continue
+
+        if target < i:
+            target_text, target_kind = merged[target]
+            merged[target] = (f"{target_text} {text}", target_kind)
+            del merged[i]
+            i = target
+        else:
+            next_text, next_kind = merged[next_index]
+            merged[i] = (f"{text} {next_text}", next_kind)
+            del merged[next_index]
+    return merged
 
 
 def _protected_positions(text: str) -> list[bool]:
@@ -301,7 +378,8 @@ def _hard_split(piece: str, max_chars: int) -> list[str]:
 
 
 def split_into_tts_chunk_items(text: str, max_chars: int = 400,
-                               dialogue_aware: bool = True) -> list[dict]:
+                               dialogue_aware: bool = True,
+                               min_words: int = MIN_CHUNK_WORDS) -> list[dict]:
     """Như :func:`split_into_tts_chunks` nhưng trả kèm nhãn giọng đọc.
 
     Mỗi item là ``{"text", "kind"}`` với ``kind`` = "dialogue" (lời thoại trong
@@ -311,6 +389,9 @@ def split_into_tts_chunk_items(text: str, max_chars: int = 400,
     ``dialogue_aware=False`` bỏ nhận diện hội thoại và mục ngoặc vuông:
     mọi chunk đều là "narration", không tách riêng lượt thoại, chỉ tham chiếu
     số chữ (chars) để gộp các câu — dùng khi tổng hợp trên Colab/Kaggle.
+
+    ``min_words`` là số từ tối thiểu của một chunk; chunk ngắn hơn được gộp
+    vào chunk kề bên (xem :func:`_merge_short_chunks`). Truyền 0 để tắt.
     """
     if dialogue_aware:
         text = split_dialogue_turns(text)
@@ -367,10 +448,14 @@ def split_into_tts_chunk_items(text: str, max_chars: int = 400,
     if buffer:
         chunks.append((buffer, "narration"))
 
+    if min_words > 0:
+        chunks = _merge_short_chunks(chunks, max_chars, min_words)
+
     return [{"text": chunk, "kind": kind} for chunk, kind in chunks]
 
 
-def split_into_tts_chunks(text: str, max_chars: int = 400) -> list[str]:
+def split_into_tts_chunks(text: str, max_chars: int = 400,
+                          min_words: int = MIN_CHUNK_WORDS) -> list[str]:
     """Greedily pack paragraphs/sentences into chunks no longer than max_chars,
     never splitting mid-sentence.
 
@@ -379,6 +464,12 @@ def split_into_tts_chunks(text: str, max_chars: int = 400) -> list[str]:
     Các mục "[...]" kề nhau trên cùng một dòng được chèn dấu chấm ngắt câu.
     Mọi câu/đoạn mở đầu bằng "[" hoặc một lượt thoại ("...", "- ...") luôn
     đứng chunk riêng để khoảng lặng chunk_pause_ms chen giữa các mục khi ghép
-    audio.
+    audio — trừ khi chunk đó ngắn hơn ``min_words`` từ, khi ấy nó được gộp vào
+    chunk kề bên để engine TTS không trả lỗi/audio rỗng với đầu vào quá ngắn
+    (mẩu 1-2 từ mà chunk kề đã đầy ``max_chars`` thì bị bỏ).
+
+    Truyền ``min_words=0`` để giữ nguyên cách tách cũ (dùng cho phụ đề, nơi
+    độ dài cue là để đọc trên màn hình chứ không phải để TTS tổng hợp).
     """
-    return [item["text"] for item in split_into_tts_chunk_items(text, max_chars)]
+    return [item["text"] for item in split_into_tts_chunk_items(
+        text, max_chars, min_words=min_words)]

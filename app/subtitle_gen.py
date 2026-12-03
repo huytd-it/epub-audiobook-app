@@ -88,7 +88,7 @@ def build_cues(
         text = (item.get("text") or "").strip()
         if not text:
             continue
-        pieces = split_into_tts_chunks(text, max_chars=max_chars_per_cue)
+        pieces = split_into_tts_chunks(text, max_chars=max_chars_per_cue, min_words=0)
         if not pieces:
             continue
         total_chars = sum(len(piece) for piece in pieces) or 1

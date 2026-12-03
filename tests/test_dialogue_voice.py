@@ -65,7 +65,11 @@ def _isolated(tmp_path, monkeypatch):
     yield
 
 
-TEXT = 'Anh ta dừng lại. "Cậu là ai?" Rồi im lặng.'
+# Lời thoại đủ dài (>= 10 từ) để đứng chunk riêng; lượt thoại 1-2 từ giờ được
+# gộp vào chunk kề (xem app.chunker.MIN_CHUNK_WORDS), nên test dùng câu thoại dài.
+DIALOGUE = '"Cậu là ai mà dám đứng chắn ngang con đường trước mặt tôi như vậy?"'
+TEXT = ("Anh ta dừng lại rất lâu, mắt nhìn về phía cuối con đường vắng. "
+        f"{DIALOGUE} Rồi anh ta im lặng, không nói thêm một lời nào nữa.")
 
 
 def _book_with_patch(conn, *, text=TEXT):
@@ -111,9 +115,9 @@ def test_dialogue_chunks_use_the_second_engine(tmp_path, monkeypatch):
 
     narration = registry.engines["narr"].calls
     assert len(narration) == 2
-    assert "Anh ta dừng lại." in narration[0]
-    assert narration[1] == "Rồi im lặng."
-    assert registry.engines["dlg"].calls == ['"Cậu là ai?"']
+    assert "Anh ta dừng lại rất lâu" in narration[0]
+    assert narration[1].startswith("Rồi anh ta im lặng")
+    assert registry.engines["dlg"].calls == [DIALOGUE]
 
 
 def test_without_dialogue_voice_a_single_engine_reads_everything(tmp_path, monkeypatch):
@@ -129,7 +133,7 @@ def test_without_dialogue_voice_a_single_engine_reads_everything(tmp_path, monke
 
     assert list(registry.engines) == ["narr"]
     assert len(registry.engines["narr"].calls) == 3
-    assert registry.engines["narr"].calls[1] == '"Cậu là ai?"'
+    assert registry.engines["narr"].calls[1] == DIALOGUE
 
 
 def test_changing_dialogue_voice_only_regenerates_dialogue_chunks(tmp_path, monkeypatch):
@@ -154,7 +158,7 @@ def test_changing_dialogue_voice_only_regenerates_dialogue_chunks(tmp_path, monk
     run(narration, dialogue)
     narration_calls = len(narration.calls)
     assert narration_calls == 2
-    assert dialogue.calls == ['"Cậu là ai?"']
+    assert dialogue.calls == [DIALOGUE]
 
     # Cùng cấu hình: mọi chunk được dùng lại, không engine nào chạy thêm.
     run(narration, dialogue)
@@ -165,7 +169,7 @@ def test_changing_dialogue_voice_only_regenerates_dialogue_chunks(tmp_path, monk
     dialogue2 = _RecordingEngine("dlg2")
     run(narration, dialogue2)
     assert len(narration.calls) == narration_calls
-    assert dialogue2.calls == ['"Cậu là ai?"']
+    assert dialogue2.calls == [DIALOGUE]
 
 
 def test_audio_settings_route_stores_and_returns_dialogue_voice(tmp_path, monkeypatch):
