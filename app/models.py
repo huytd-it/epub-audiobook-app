@@ -67,6 +67,11 @@ class Book:
     export_tts_with_effects: int | None = None
     export_tts_voice_id: str | None = None
 
+    # novel-platform: uid/slug của sách bên core-api (rỗng = chưa nối).
+    platform_uid: str = ""
+    platform_slug: str = ""
+
+
 @dataclass
 class Chapter:
     id: int
@@ -78,6 +83,10 @@ class Chapter:
     is_excluded: bool = False
     chapter_no: int | None = None  # số chương đọc được từ tiêu đề ("Chương 12" -> 12)
     text_hash: str | None = None  # dùng để so khớp khi re-import EPUB
+    # novel-platform: uid bền vững của chương bên core-api + hash nội dung lần
+    # đồng bộ gần nhất (khóa để phát hiện chương đã đổi sau khi TTS).
+    platform_uid: str | None = None
+    platform_hash: str | None = None
 
 
 @dataclass
@@ -111,6 +120,11 @@ class Patch:
     # Giọng đọc riêng của patch (model + voice). NULL = kế thừa audio settings của sách.
     tts_model: str | None = None
     tts_voice_id: str | None = None
+    # novel-platform: {chapter_index: content_hash} lúc TTS xong patch, và dấu
+    # "cần TTS lại" khi chương nguồn đã đổi so với snapshot đó (không tự render).
+    source_snapshot_json: str | None = None
+    source_stale_at: str | None = None
+    source_stale_reason: str | None = None
 
 
 @dataclass

@@ -52,6 +52,17 @@ class Settings(BaseSettings):
     # lại hành vi cũ: app tự nhặt lại mọi việc dở dang.
     clean_start_on_startup: bool = True
 
+    # ------------------------------------------------------------------
+    # novel-platform (/internal) — kho chương dùng chung với novel2epub.
+    # URL phải trỏ thẳng vào core-api trong mạng nội bộ: /internal từ chối
+    # request đi qua Cloudflare Tunnel. Token lấy từ INTERNAL_TOKENS của
+    # core-api (>= 32 ký tự) và KHÔNG bao giờ được log.
+    # ------------------------------------------------------------------
+    platform_url: str = "http://127.0.0.1:8000"
+    platform_token: str = ""
+    platform_timeout_seconds: float = 120.0
+    platform_enabled: bool = True
+
     # YouTube upload
     youtube_client_id: str = ""
     youtube_client_secret: str = ""

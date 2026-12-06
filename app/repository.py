@@ -603,7 +603,31 @@ def claim_next_pending_patch(conn: sqlite3.Connection) -> Patch | None:
 
 
 def mark_patch_done(conn: sqlite3.Connection, patch_id: int, audio_path: str) -> None:
-    _update_status(conn, "patch", patch_id, status="done", audio_path=audio_path)
+    """Đánh dấu patch TTS xong + chụp hash nguồn mà audio này được làm từ đó.
+
+    Snapshot `{chapter_index: platform content_hash}` là mốc để lần đồng bộ sau
+    biết chương nào đã đổi kể từ lúc TTS và đánh dấu patch "cần TTS lại". Ghi ở
+    đây (một chỗ duy nhất patch chuyển sang done) nên snapshot luôn khớp audio.
+    Xoá dấu stale cũ: patch vừa được render lại là bản mới.
+    """
+    patch = get_patch(conn, patch_id)
+    snapshot = "{}"
+    if patch is not None:
+        rows = conn.execute(
+            "SELECT chapter_index, platform_hash FROM chapter "
+            "WHERE book_id = ? AND chapter_index BETWEEN ? AND ?",
+            (patch.book_id, patch.chapter_start, patch.chapter_end),
+        ).fetchall()
+        snapshot = json.dumps(
+            {str(row["chapter_index"]): (row["platform_hash"] or "") for row in rows},
+            ensure_ascii=False,
+        )
+    _update_status(
+        conn, "patch", patch_id,
+        status="done", audio_path=audio_path,
+        source_snapshot_json=snapshot,
+        source_stale_at=None, source_stale_reason=None,
+    )
 
 
 def update_patch_chunk_count(conn: sqlite3.Connection, patch_id: int, chunk_count: int) -> None:

@@ -3032,6 +3032,16 @@ def apply_book_playlist_description(conn: sqlite3.Connection, book_id: int | Non
 
 
 @_with_upload_account
+def _push_to_platform(conn: sqlite3.Connection, upload_id: int) -> None:
+    """Đẩy link video + playlist sang novel-platform; lỗi chỉ được ghi lại."""
+    try:
+        from app.platform_push import push_upload
+
+        push_upload(conn, upload_id)
+    except Exception:  # noqa: BLE001 - platform không bao giờ làm hỏng upload YouTube
+        logger.warning("platform push lỗi cho upload %s", upload_id, exc_info=True)
+
+
 def postprocess_upload(conn: sqlite3.Connection, upload_id: int) -> dict:
     """Set thumbnail and add to playlist for a completed upload.
 
@@ -3044,6 +3054,7 @@ def postprocess_upload(conn: sqlite3.Connection, upload_id: int) -> dict:
     if row["status"] != "done" or not row["youtube_video_id"]:
         raise ValueError(f"upload {upload_id} is not done")
     if row["thumbnail_status"] == "done" and row["playlist_status"] == "done":
+        _push_to_platform(conn, upload_id)
         return {"status": "published", "youtube_video_id": row["youtube_video_id"]}
 
     try:
@@ -3156,6 +3167,7 @@ def postprocess_upload(conn: sqlite3.Connection, upload_id: int) -> dict:
                 )
                 conn.commit()
 
+        _push_to_platform(conn, upload_id)
         return {"status": "published", "youtube_video_id": youtube_video_id}
 
     except Exception as exc:

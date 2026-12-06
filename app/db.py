@@ -1139,6 +1139,41 @@ def _migrate(conn: sqlite3.Connection) -> None:
             conn.execute(f"ALTER TABLE youtube_uploads ADD COLUMN {name} {definition}")
     if "validation_report_json" not in uploads_existing:
         conn.execute("ALTER TABLE youtube_uploads ADD COLUMN validation_report_json TEXT")
+    # novel-platform (/internal): định danh bền vững để đồng bộ kho chương và
+    # đẩy ngược link video; cột đọc thẳng vào dataclass nên phải có đủ bên models.
+    platform_book_existing = {row["name"] for row in conn.execute("PRAGMA table_info(book)")}
+    for name, definition in {
+        "platform_uid": "TEXT NOT NULL DEFAULT ''",
+        "platform_slug": "TEXT NOT NULL DEFAULT ''",
+    }.items():
+        if name not in platform_book_existing:
+            conn.execute(f"ALTER TABLE book ADD COLUMN {name} {definition}")
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_book_platform_uid "
+        "ON book(platform_uid) WHERE platform_uid <> ''"
+    )
+    platform_chapter_existing = {row["name"] for row in conn.execute("PRAGMA table_info(chapter)")}
+    for name, definition in {
+        "platform_uid": "TEXT",
+        "platform_hash": "TEXT",
+    }.items():
+        if name not in platform_chapter_existing:
+            conn.execute(f"ALTER TABLE chapter ADD COLUMN {name} {definition}")
+    platform_patch_existing = {row["name"] for row in conn.execute("PRAGMA table_info(patch)")}
+    for name, definition in {
+        "source_snapshot_json": "TEXT",
+        "source_stale_at": "TEXT",
+        "source_stale_reason": "TEXT",
+    }.items():
+        if name not in platform_patch_existing:
+            conn.execute(f"ALTER TABLE patch ADD COLUMN {name} {definition}")
+    for name, definition in {
+        "platform_status": "TEXT NOT NULL DEFAULT 'pending'",
+        "platform_error": "TEXT",
+        "platform_pushed_at": "TEXT",
+    }.items():
+        if name not in uploads_existing:
+            conn.execute(f"ALTER TABLE youtube_uploads ADD COLUMN {name} {definition}")
     pipeline_late = {row["name"] for row in conn.execute("PRAGMA table_info(patch_pipeline)")}
     for name, definition in {
         "preflight_status": "TEXT",

@@ -52,6 +52,8 @@ const SPA_ROUTES = [
   /^\/socials(\/(youtube|facebook|tiktok))?$/,
   // Trang "Mạng & Server": /network; API của nó nằm dưới /network/api/.
   /^\/network$/,
+  // Trang "Web đọc" (novel-platform): /platform; API dưới /api/platform/.
+  /^\/platform$/,
 ];
 
 const isSpaNavigation = (req: { url?: string; method?: string; headers: Record<string, any> }) => {
