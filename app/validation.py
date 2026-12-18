@@ -757,7 +757,7 @@ def summarize_patch_ranges(reports: list[PatchRangeReport]) -> dict:
 def validate_planned_ranges(planned: list[dict]) -> list[Issue]:
     """Soát khoảng chương của các patch *sắp* tạo, để cảnh báo ngay ở bước xem trước."""
     issues: list[Issue] = []
-    ordered = sorted(planned, key=lambda entry: entry.get("patch_index", 0))
+    ordered = sorted(planned, key=lambda entry: entry.get("chapter_start", 0))
     for previous, current in zip(ordered, ordered[1:]):
         gap = current["chapter_start"] - previous["chapter_end"] - 1
         if gap > 0:

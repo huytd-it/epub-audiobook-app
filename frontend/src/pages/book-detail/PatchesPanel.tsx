@@ -6,6 +6,7 @@ import {
   FileSearch,
   Film,
   Layers,
+  Lock,
   RotateCcw,
   ScanText,
   Search,
@@ -134,6 +135,13 @@ const PatchRow = React.memo(function PatchRow({
   const actualStart = numberedChapters[0];
   const actualEnd = numberedChapters[numberedChapters.length - 1];
   const patchLabel = patch.name || `Patch ${patch.patch_index + 1}`;
+  const locked = Boolean(patch.locked) || hasVideo(pipeline);
+  const lockReason = patch.lock_reason || "Đã có video — tự động khóa, giữ nguyên khi xây dựng lại";
+  const contentChanged = Boolean(patch.content_changed || patch.source_stale_at || patch.source_stale_reason);
+  const contentReason =
+    patch.content_change_reason ||
+    patch.source_stale_reason ||
+    "Nội dung chương đã thay đổi so với lúc tạo audio";
 
   // Bấm vào phần trống của dòng để chọn; nút/link/ô nhập bên trong vẫn giữ hành vi riêng.
   const selectFromEvent = (event: React.MouseEvent, fallback: SelectMode) =>
@@ -184,8 +192,24 @@ const PatchRow = React.memo(function PatchRow({
           </span>
         </button>
 
-        {(rangeBad || textTotals?.total) && (
+        {(rangeBad || textTotals?.total || locked || contentChanged) && (
           <div className="mt-1 flex flex-wrap gap-1">
+            {locked && (
+              <span
+                title={lockReason}
+                className="inline-flex items-center gap-1 rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-700"
+              >
+                <Lock className="h-2.5 w-2.5" /> Đã khóa · có video
+              </span>
+            )}
+            {contentChanged && (
+              <span
+                title={contentReason}
+                className="inline-flex items-center gap-1 rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-medium text-amber-900"
+              >
+                <AlertTriangle className="h-2.5 w-2.5" /> Nội dung đã đổi
+              </span>
+            )}
             {rangeBad && (
               <button
                 onClick={() => onOpenIssues(patch)}
@@ -520,6 +544,15 @@ export function PatchesPanel({
     };
   }, [patches, pipelines]);
 
+  const lockedCount = useMemo(
+    () => patches.filter((patch) => patch.locked || hasVideo(pipelines[String(patch.id)])).length,
+    [patches, pipelines]
+  );
+  const contentChangedCount = useMemo(
+    () => patches.filter((patch) => patch.content_changed || patch.source_stale_at).length,
+    [patches]
+  );
+
   const rangeSummary = ranges?.summary;
   const rangeByPatchId = useMemo(() => {
     const map: Record<number, PatchRangeReport> = {};
@@ -739,6 +772,20 @@ export function PatchesPanel({
               aria-label="Tìm theo tên chương hoặc patch ID"
             />
           </div>
+          {(lockedCount > 0 || contentChangedCount > 0) && (
+            <div className="flex flex-wrap gap-1.5 text-[10px]">
+              {lockedCount > 0 && (
+                <span className="inline-flex items-center gap-1 rounded bg-slate-100 px-2 py-0.5 font-medium text-slate-700">
+                  <Lock className="h-2.5 w-2.5" /> {lockedCount} patch đã khóa (có video) — giữ nguyên khi build lại
+                </span>
+              )}
+              {contentChangedCount > 0 && (
+                <span className="inline-flex items-center gap-1 rounded bg-amber-100 px-2 py-0.5 font-medium text-amber-900">
+                  <AlertTriangle className="h-2.5 w-2.5" /> {contentChangedCount} patch đổi nội dung sau khi tạo audio
+                </span>
+              )}
+            </div>
+          )}
           <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">
             <Field label="Trạng thái">
               <select

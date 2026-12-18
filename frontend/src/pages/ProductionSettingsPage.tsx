@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { AudioLines, Image, Layers, Save, Settings2, X } from "lucide-react";
-import { api, VoiceItem, postJson } from "@/api";
+import { api, KaggleAccount, VoiceItem, postJson } from "@/api";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { VoicePreviewButton } from "@/components/common/VoicePreviewButton";
@@ -37,6 +37,7 @@ const GROUPS: { key: ProductionGroup; label: string; hint: string }[] = [
   { key: "youtube", label: "YouTube", hint: "Tiêu đề, description, timeline, tags và playlist." },
   { key: "branding", label: "Thương hiệu", hint: "Watermark văn bản, logo và mục tiêu áp dụng trên thumbnail, podcast và video." },
   { key: "intro", label: "Intro & CTA", hint: "Kênh, intro động đầu patch và CTA ngẫu nhiên giữa chương." },
+  { key: "kaggle", label: "Colab / Kaggle", hint: "Mặc định cho Export Colab / Kaggle: TTS, hiệu ứng, tự dựng video / upload YouTube và tài khoản chạy." },
 ];
 
 const NORMALIZATION_LABELS: { key: keyof NormalizationSettings; label: string }[] = [
@@ -544,8 +545,10 @@ export function ProductionSettingsPage() {
   const [playlists, setPlaylists] = useState<{ id: string; title: string }[]>([]);
   const [logoBrowserOpen, setLogoBrowserOpen] = useState(false);
   const [frameBrowserOpen, setFrameBrowserOpen] = useState(false);
+  const [kaggleAccounts, setKaggleAccounts] = useState<KaggleAccount[]>([]);
 
   const { ttsModels, voiceOptions } = useGlobalTtsOptions(draft?.audio.model_id || "");
+  const kaggleTts = useGlobalTtsOptions(draft?.kaggle?.model_id || "");
 
   useEffect(() => {
     api<ProductionSettings>("/production-settings")
@@ -558,6 +561,9 @@ export function ProductionSettingsPage() {
     api<{ items: { id: string; title: string }[] }>("/youtube/api/playlists")
       .then((res) => setPlaylists(res.items || []))
       .catch(() => setPlaylists([]));
+    api<{ accounts?: KaggleAccount[] }>("/api/ui/kaggle")
+      .then((res) => setKaggleAccounts(res.accounts || []))
+      .catch(() => setKaggleAccounts([]));
   }, []);
 
   const patchGroup = useCallback(
@@ -1152,6 +1158,105 @@ export function ProductionSettingsPage() {
                 )}
                 <p className="text-[11px] text-muted-foreground">Patch 1 chương không chèn CTA. Vị trí CTA deterministic theo hash(patch_id + template + channel_name).</p>
               </div>
+            </div>
+          )}
+
+          {tab === "kaggle" && (
+            <div className="space-y-4">
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                <Field label="TTS model">
+                  <select
+                    className={selectClass}
+                    value={draft.kaggle.model_id}
+                    onChange={(event) => patchGroup("kaggle", { model_id: event.target.value })}
+                  >
+                    {kaggleTts.ttsModels.length ? (
+                      kaggleTts.ttsModels.map((model) => (
+                        <option key={model.id} value={model.id}>
+                          {model.name}
+                        </option>
+                      ))
+                    ) : (
+                      <option value={draft.kaggle.model_id}>{draft.kaggle.model_id}</option>
+                    )}
+                  </select>
+                </Field>
+                <Field label="Voice ID" hint="Bỏ trống = voice mặc định của model">
+                  <Combobox
+                    className="min-w-0 flex-1"
+                    value={draft.kaggle.voice_id}
+                    options={[
+                      { value: "", label: "Mặc định của model" },
+                      ...kaggleTts.voiceOptions.map((option) => ({ ...option, description: option.value })),
+                    ]}
+                    onChange={(voiceId) => patchGroup("kaggle", { voice_id: voiceId })}
+                    placeholder="Tìm hoặc chọn voice..."
+                    aria-label="Voice ID"
+                  />
+                </Field>
+                <Field label="Max chars" hint="0 = mặc định">
+                  <input
+                    className={fieldClass}
+                    type="number"
+                    min="0"
+                    value={draft.kaggle.max_chars}
+                    onChange={(event) => patchGroup("kaggle", { max_chars: Number(event.target.value) || 0 })}
+                  />
+                </Field>
+                <div className="flex items-end">
+                  <CheckField
+                    checked={draft.kaggle.with_effects}
+                    onChange={(value) => patchGroup("kaggle", { with_effects: value })}
+                    label="Chèn hiệu ứng âm thanh"
+                  />
+                </div>
+                <Field
+                  label="Tài khoản Kaggle"
+                  hint="Tự chọn = dùng tài khoản đang rảnh. Quản lý tài khoản ở trang Drive & Đồng bộ."
+                >
+                  <select
+                    className={selectClass}
+                    value={draft.kaggle.kaggle_account_id || 0}
+                    onChange={(event) => patchGroup("kaggle", { kaggle_account_id: Number(event.target.value) || 0 })}
+                  >
+                    <option value={0}>Tự chọn tài khoản đang rảnh</option>
+                    {kaggleAccounts.map((account) => (
+                      <option key={account.id} value={account.id} disabled={account.status === "disabled"}>
+                        {account.label || account.username} — {account.username}
+                        {account.status === "disabled" ? " (đã tắt)" : ""}
+                      </option>
+                    ))}
+                    {draft.kaggle.kaggle_account_id > 0 &&
+                      !kaggleAccounts.some((account) => account.id === draft.kaggle.kaggle_account_id) && (
+                        <option value={draft.kaggle.kaggle_account_id}>
+                          #{draft.kaggle.kaggle_account_id} (không còn khả dụng)
+                        </option>
+                      )}
+                  </select>
+                </Field>
+              </div>
+              <div className="flex flex-wrap items-center gap-4 rounded-md border border-border p-3">
+                <CheckField
+                  checked={draft.kaggle.auto_create_video || draft.kaggle.auto_upload_youtube}
+                  disabled={draft.kaggle.auto_upload_youtube}
+                  onChange={(value) => patchGroup("kaggle", { auto_create_video: value })}
+                  label="Tự động dựng video sau khi có audio"
+                />
+                <CheckField
+                  checked={draft.kaggle.auto_upload_youtube}
+                  onChange={(value) =>
+                    patchGroup("kaggle", {
+                      auto_upload_youtube: value,
+                      ...(value ? { auto_create_video: true } : {}),
+                    })
+                  }
+                  label="Tự động upload YouTube sau khi có video"
+                />
+              </div>
+              <p className="text-[11px] text-muted-foreground">
+                Batch Kaggle luôn chạy chuỗi từng patch (per_patch): audio xong sẽ tự dựng video / upload theo cấu hình trên.
+                Mỗi ebook có thể tùy chỉnh riêng nhóm này trong Cấu hình sản xuất.
+              </p>
             </div>
           )}
 

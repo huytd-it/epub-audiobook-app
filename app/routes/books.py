@@ -22,10 +22,11 @@ from app.youtube_metadata import get_book_youtube_config, save_book_youtube_conf
 from app.video_config import save_book_video_config, validate_video_config
 from app.audio_merge import DEFAULT_CHAPTER_PAUSE_MS, DEFAULT_CHUNK_PAUSE_MS
 from app.production_defaults import (get_effective_audio_config, get_effective_branding_config,
+                                     get_effective_kaggle_config,
                                      get_effective_normalization_options,
                                      get_effective_video_config, get_effective_youtube_config,
-                                     save_book_audio_section, set_book_group_mode_db,
-                                     validate_pause_ms)
+                                     save_book_audio_section, save_book_kaggle_config,
+                                     set_book_group_mode_db, validate_pause_ms)
 from app import youtube
 from app import db as app_db
 
@@ -623,41 +624,28 @@ def get_export_audio_settings(request: Request, book_id: int):
         book = repository.get_book(conn, book_id)
         if book is None:
             raise HTTPException(404, "book not found")
-        return {
-            "model_id": book.export_tts_model or "omnivoice",
-            "voice_id": book.export_tts_voice_id or "",
-            "max_chars": book.export_tts_max_chars or 1200,
-            "with_effects": bool(book.export_tts_with_effects),
-        }
+        return get_effective_kaggle_config(conn, book)
 
 
 @router.post("/books/{book_id}/export-audio-settings")
 async def save_export_audio_settings(request: Request, book_id: int):
     data = await request.json()
-    model_id = str(data.get("model_id") or "omnivoice").strip()
-    voice_id = str(data.get("voice_id") or "").strip()
-    try:
-        max_chars = max(0, int(data.get("max_chars") or 1200))
-    except (TypeError, ValueError) as exc:
-        raise HTTPException(400, "max_chars không hợp lệ") from exc
-    with_effects = bool(data.get("with_effects", False))
+    if not isinstance(data, dict):
+        raise HTTPException(400, "payload must be an object")
     with locked_conn(request) as conn:
-        if repository.get_book(conn, book_id) is None:
+        book = repository.get_book(conn, book_id)
+        if book is None:
             raise HTTPException(404, "book not found")
-        conn.execute(
-            """UPDATE book
-                  SET export_tts_model=?, export_tts_voice_id=?, export_tts_max_chars=?,
-                      export_tts_with_effects=?, updated_at=CURRENT_TIMESTAMP
-                WHERE id=?""",
-            (model_id, voice_id or None, max_chars, int(with_effects), book_id),
-        )
+        base = get_effective_kaggle_config(conn, book)
+        merged = {**base, **{key: value for key, value in data.items() if key in base}}
+        try:
+            saved = save_book_kaggle_config(conn, book_id, merged)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
         conn.commit()
-    return {
-        "model_id": model_id,
-        "voice_id": voice_id,
-        "max_chars": max_chars,
-        "with_effects": with_effects,
-    }
+        saved = {**saved, "kaggle_account_id": get_effective_kaggle_config(
+            conn, repository.get_book(conn, book_id))["kaggle_account_id"]}
+    return saved
 
 
 @router.get("/books/{book_id}/metadata")
@@ -1696,15 +1684,35 @@ async def auto_build_patches(
             raise HTTPException(status_code=400, detail="patch_size must be an integer")
     force_rebuild = force_str in ("true", "1", "on") if force_str else False
 
+    plan: dict | None = None
     with locked_conn(request) as conn:
         book = repository.get_book(conn, book_id)
         if book is None:
             raise HTTPException(status_code=404, detail=f"book {book_id} not found")
         try:
+            plan = repository.preview_auto_build_plan(conn, book_id, start_chapter, end_chapter, patch_size)
             repository.auto_build_patches(conn, book_id, start_chapter, end_chapter, patch_size, force_rebuild=force_rebuild)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    wants_json = (
+        request.query_params.get("ajax") in {"1", "true"}
+        or "application/json" in (request.headers.get("accept") or "")
+    )
+    if wants_json and plan is not None:
+        return JSONResponse(
+            {
+                "created": len(plan["patches"]),
+                "replaced": len(plan["replaced"]),
+                "kept_locked": len(plan["kept"]),
+                "patches": plan["patches"],
+                "kept": plan["kept"],
+                "replaced_patches": plan["replaced"],
+                "effective_start": plan["effective_start"],
+                "blocked_end_chapter": plan.get("blocked_end_chapter"),
+                "blocked_patch_index": plan.get("blocked_patch_index"),
+            }
+        )
     return RedirectResponse(url=f"/books/{book_id}", status_code=303)
 
 
@@ -1721,12 +1729,117 @@ def preview_auto_build(
         if repository.get_book(conn, book_id) is None:
             raise HTTPException(status_code=404, detail=f"book {book_id} not found")
         try:
-            planned = repository.preview_auto_build(
+            plan = repository.preview_auto_build_plan(
                 conn, book_id, start_chapter, end_chapter, patch_size,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return JSONResponse({"patches": planned})
+    return JSONResponse(
+        {
+            "patches": plan["patches"],
+            "kept": plan["kept"],
+            "replaced": plan["replaced"],
+            "effective_start": plan["effective_start"],
+            "effective_end": plan["effective_end"],
+            "blocked_end_chapter": plan.get("blocked_end_chapter"),
+            "blocked_patch_index": plan.get("blocked_patch_index"),
+        }
+    )
+
+
+@router.post("/books/{book_id}/patches/auto-build/batch-preview")
+async def preview_auto_build_batch(request: Request, book_id: int):
+    """Preview several build ranges sequentially (one row per range)."""
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid JSON body")
+    ranges = body.get("ranges") if isinstance(body, dict) else None
+    if not isinstance(ranges, list) or not ranges:
+        raise HTTPException(status_code=400, detail="ranges must be a non-empty list")
+    with locked_conn(request) as conn:
+        if repository.get_book(conn, book_id) is None:
+            raise HTTPException(status_code=404, detail=f"book {book_id} not found")
+        try:
+            plan = repository.preview_auto_build_ranges_plan(conn, book_id, ranges)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return JSONResponse(plan)
+
+
+@router.post("/books/{book_id}/patches/auto-build-batch")
+async def auto_build_patches_batch(request: Request, book_id: int):
+    """Apply several build ranges in order using the same per-range logic as auto-build."""
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid JSON body")
+    ranges = body.get("ranges") if isinstance(body, dict) else None
+    if not isinstance(ranges, list) or not ranges:
+        raise HTTPException(status_code=400, detail="ranges must be a non-empty list")
+    results: list[dict] = []
+    with locked_conn(request) as conn:
+        if repository.get_book(conn, book_id) is None:
+            raise HTTPException(status_code=404, detail=f"book {book_id} not found")
+        for index, raw in enumerate(ranges):
+            if not isinstance(raw, dict):
+                raise HTTPException(status_code=400, detail=f"Range #{index + 1}: invalid range")
+            raw_start = raw.get("start_chapter")
+            try:
+                start = int(raw_start)
+            except (TypeError, ValueError):
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Range #{index + 1}: start_chapter is required and must be an integer",
+                ) from None
+            raw_end = raw.get("end_chapter")
+            if raw_end is None or str(raw_end).strip() == "":
+                end = None
+            else:
+                try:
+                    end = int(raw_end)
+                except (TypeError, ValueError):
+                    raise HTTPException(
+                        status_code=400, detail=f"Range #{index + 1}: end_chapter must be an integer"
+                    ) from None
+            raw_size = raw.get("patch_size")
+            if raw_size is None or str(raw_size).strip() == "":
+                size = None
+            else:
+                try:
+                    size = int(raw_size)
+                except (TypeError, ValueError):
+                    raise HTTPException(
+                        status_code=400, detail=f"Range #{index + 1}: patch_size must be an integer"
+                    ) from None
+            try:
+                plan = repository.preview_auto_build_plan(conn, book_id, start, end, size)
+                patches = repository.auto_build_patches(conn, book_id, start, end, size)
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=400, detail=f"Range #{index + 1}: {exc}"
+                ) from exc
+            results.append(
+                {
+                    "index": index,
+                    "created": len(plan["patches"]),
+                    "replaced": len(plan["replaced"]),
+                    "kept_locked": len(plan["kept"]),
+                    "effective_start": plan["effective_start"],
+                    "effective_end": plan["effective_end"],
+                    "blocked_end_chapter": plan.get("blocked_end_chapter"),
+                    "blocked_patch_index": plan.get("blocked_patch_index"),
+                    "patch_count": len(patches),
+                }
+            )
+    return JSONResponse(
+        {
+            "results": results,
+            "created": sum(item["created"] for item in results),
+            "replaced": sum(item["replaced"] for item in results),
+            "kept_locked": max((item["kept_locked"] for item in results), default=0),
+        }
+    )
 
 
 @router.get("/books/{book_id}/patches/{patch_id}/text", response_class=PlainTextResponse)

@@ -12,7 +12,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from app import chunk_import, drive_export, egress, google_drive, kaggle_accounts, kaggle_api, kaggle_packages as packages
-from app import patch_import, repository
+from app import kaggle_model_cache, patch_import, repository
 from app.config import settings
 from app.jobqueue.models import JobFatalError, JobRescheduled
 from app.kaggle_api import KernelStatus
@@ -250,8 +250,12 @@ def handle(ctx):
                 if ctx.should_cancel():
                     raise asyncio.CancelledError()
                 ctx.progress(0, len(payload["patch_ids"]), phase="pushing")
+                model_sources = kaggle_model_cache.kernel_sources_for(
+                    ctx, account_ref, account["username"], payload.get("model_id") or "voxcpm2",
+                )
                 # Keep the original account and slug on every continuation.
-                kernel_ref = _push_kernel(account_ref, staging, account["username"], package["slug"])
+                kernel_ref = _push_kernel(account_ref, staging, account["username"], package["slug"],
+                                          kernel_sources=model_sources)
                 packages.update(conn, package["id"], kaggle_account_id=account["id"], kernel_ref=kernel_ref)
                 ctx.log(f"Đã push version: https://www.kaggle.com/code/{kernel_ref}")
                 status = _after_push(ctx, "đọc trạng thái kernel",

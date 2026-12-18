@@ -8,9 +8,27 @@ export type PlannedPatch = {
   chapter_no_end?: number | null;
   name: string;
   chunk_count: number;
+  /** Các patch cũ (chưa khóa) sẽ được gộp/thay bởi patch mới này. */
+  replaces?: number[];
+};
+
+export type PlannedPatchKept = {
+  id?: number;
+  patch_index: number;
+  chapter_start: number;
+  chapter_end: number;
+  chapter_no_start?: number | null;
+  chapter_no_end?: number | null;
+  name: string;
+  chapter_count: number;
+  status: string;
+  patch_size?: number | null;
+  has_audio?: boolean;
+  lock_reason?: string;
 };
 
 export type BookRecord = Book & {
+  patch_size?: number;
   final_audio_path?: string | null;
   final_video_path?: string | null;
   voice_clip_path?: string | null;
@@ -268,7 +286,7 @@ export type YouTubeMetadataPreview = {
   youtube: { mode: string; playlist_id: string };
 };
 
-export type ConfigTab = "audio" | "normalization" | "video" | "youtube" | "branding" | "intro";
+export type ConfigTab = "audio" | "normalization" | "video" | "youtube" | "branding" | "intro" | "kaggle";
 
 export type ProductionGroup = ConfigTab;
 
@@ -279,6 +297,16 @@ export type IntroConfig = {
   cta_enabled: boolean;
   cta_template: string;
   cta_max_per_patch: number;
+};
+export type KaggleExportConfig = {
+  model_id: string;
+  voice_id: string;
+  max_chars: number;
+  with_effects: boolean;
+  auto_create_video: boolean;
+  auto_upload_youtube: boolean;
+  /** 0 = tự chọn tài khoản Kaggle đang rảnh. */
+  kaggle_account_id: number;
 };
 export type ProductionMode = "inherit" | "custom";
 export type ProductionSettings = {
@@ -303,6 +331,7 @@ export type ProductionSettings = {
     youtube: YouTubeConfig;
     branding: BrandingConfig;
     intro: IntroConfig;
+    kaggle: KaggleExportConfig;
   };
   book_id?: number;
   modes?: Record<ProductionGroup, ProductionMode>;
@@ -620,7 +649,14 @@ export type ReimportPlan = {
 };
 
 export type ExtendPlan = {
-  patches: { patch_index: number; chapter_start: number; chapter_end: number; name: string; chunk_count: number }[];
+  patches: {
+    patch_index: number;
+    chapter_start: number;
+    chapter_end: number;
+    name: string;
+    chunk_count: number;
+    replaces?: number[];
+  }[];
   uncovered_chapters: number;
 };
 
@@ -726,6 +762,11 @@ export type AudioSettings = {
   /** Chỉ dùng cho cấu hình TTS của sách (export không có khoảng lặng riêng). */
   chunkPauseMs?: string;
   chapterPauseMs?: string;
+  /** Tùy chọn Export Colab / Kaggle (lấy từ nhóm kaggle trong Cấu hình mặc định). */
+  autoCreateVideo?: boolean;
+  autoUploadYoutube?: boolean;
+  /** "" = tự chọn tài khoản Kaggle đang rảnh. */
+  kaggleAccountId?: string;
 };
 
 export type BackgroundItem = { name: string; path: string; is_video: boolean; is_default?: boolean };

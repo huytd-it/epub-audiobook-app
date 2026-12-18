@@ -18,6 +18,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from app import chunk_import, drive_export, egress, kaggle_accounts, kaggle_api, patch_import, repository
+from app import kaggle_model_cache
 from app.config import settings
 from app.jobqueue.context import JobContext
 from app.jobqueue.models import JobFatalError, JobRescheduled
@@ -89,7 +90,10 @@ def _kernel_slug(book_id: int, patch_ids: list[int]) -> str:
     return f"epub-tts-batch-{book_id}-{digest}"
 
 
-def _kernel_metadata(username: str, slug: str, _legacy_dataset_ref: str | None = None) -> dict:
+def _kernel_metadata(
+    username: str, slug: str, _legacy_dataset_ref: str | None = None,
+    kernel_sources: list[str] | None = None,
+) -> dict:
     """The title is the slug verbatim, and deliberately so: Kaggle derives a NEW
     kernel's slug from its title and ignores the slug the push asked for when the two
     disagree, so a prettier title ("epub-tts batch 18") lands the kernel on a
@@ -107,11 +111,15 @@ def _kernel_metadata(username: str, slug: str, _legacy_dataset_ref: str | None =
         "machine_shape": settings.kaggle_machine_shape,
         "enable_internet": True,
         "dataset_sources": [],
+        # Model cache kernel output (app/kaggle_model_cache.py), mounted under
+        # /kaggle/input so Cell 7 loads the weights without downloading them.
+        "kernel_sources": list(kernel_sources or []),
     }
 
 
 def _push_kernel(
     account_ref: kaggle_api.KaggleAccount, package_dir: Path, username: str, slug: str,
+    kernel_sources: list[str] | None = None,
 ) -> str:
     """Push, turning Kaggle's title collision into a fatal error rather than letting
     the job spend its remaining attempts on it: the title is the slug, so every retry
@@ -119,7 +127,7 @@ def _push_kernel(
     throwaway dataset first."""
     try:
         return kaggle_api.push_kernel(
-            account_ref, package_dir, _kernel_metadata(username, slug),
+            account_ref, package_dir, _kernel_metadata(username, slug, kernel_sources=kernel_sources),
         )
     except RuntimeError as exc:
         if "ALREADY_EXISTS" not in str(exc):
@@ -814,11 +822,15 @@ def handle(ctx: JobContext) -> dict | None:
                 )
 
             ctx.progress(done, total, phase="pushing")
+            model_sources = kaggle_model_cache.kernel_sources_for(
+                ctx, account_ref, account["username"], model_id,
+            )
             ctx.log(f"Pushing kernel {account['username']}/{slug} ({len(patches)} patch(es))")
             kernel_ref = ""
             for attach_attempt in range(1, _ATTACH_RETRY_ATTEMPTS + 1):
                 kernel_ref = _push_kernel(
                     account_ref, package_dir, account["username"], slug,
+                    kernel_sources=model_sources,
                 )
                 ctx.log(f"Kernel đã push: https://www.kaggle.com/code/{kernel_ref}")
                 usage_id = kaggle_accounts.record_usage_start(conn, account["id"], kernel_ref)

@@ -19,18 +19,23 @@ export function SectionHead({
 }: {
   icon: React.ElementType;
   title: string;
-  detail: string;
+  detail?: string;
   action?: React.ReactNode;
 }) {
   return (
-    <div className="flex items-start justify-between gap-3">
-      <div className="flex items-start gap-3">
-        <div className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-md bg-primary/10 text-primary">
+    <div className={cn("flex justify-between gap-3", detail ? "items-start" : "items-center")}>
+      <div className={cn("flex gap-3", detail ? "items-start" : "items-center")}>
+        <div
+          className={cn(
+            "flex shrink-0 items-center justify-center rounded-md bg-primary/10 text-primary",
+            detail ? "mt-0.5 h-9 w-9" : "h-7 w-7"
+          )}
+        >
           <Icon className="h-4 w-4" />
         </div>
         <div>
           <CardTitle className="text-sm font-bold tracking-tight">{title}</CardTitle>
-          <p className="mt-1 text-xs font-normal text-muted-foreground">{detail}</p>
+          {detail && <p className="mt-1 text-xs font-normal text-muted-foreground">{detail}</p>}
         </div>
       </div>
       {action}

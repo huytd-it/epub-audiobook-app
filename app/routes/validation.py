@@ -25,6 +25,7 @@ from app.validation import (
     canonical_chapter_title,
     check_title_format,
     numbering_flags,
+    sort_chapters_by_number,
     summarize,
     summarize_patch_ranges,
     summarize_spans,
@@ -244,6 +245,7 @@ def reimport_preview(
         raise HTTPException(status_code=400, detail="Không tìm thấy file EPUB gốc của sách.")
 
     parsed = parse_epub(epub_path)
+    parsed, _ = sort_chapters_by_number(parsed)
     sliced, ranged = _slice_parsed(parsed, parsed_start, parsed_end)
     with locked_conn(request) as conn:
         plan = repository.diff_chapters_against_epub(conn, book_id, sliced)
@@ -283,6 +285,7 @@ async def reimport_preview_upload(
         parsed = parse_epub(str(tmp_path))
     finally:
         tmp_path.unlink(missing_ok=True)
+    parsed, _ = sort_chapters_by_number(parsed)
 
     sliced, ranged = _slice_parsed(parsed, parsed_start, parsed_end)
     with locked_conn(request) as conn:
@@ -334,11 +337,29 @@ async def reimport(
 
     try:
         parsed = parse_epub(str(source))
+        parsed, _ = sort_chapters_by_number(parsed)
         parsed, _ = _slice_parsed(parsed, parsed_start, parsed_end)
         with locked_conn(request) as conn:
             result = repository.append_new_chapters(
                 conn, book_id, parsed, update_changed=bool(update_changed)
             )
+            # A book that already has patches gets its new chapters folded in
+            # automatically: the trailing partial unlocked patch is merged with
+            # them and regrouped by the book/tail width. Locked patches (video)
+            # are never touched.
+            had_patches = bool(repository.list_patches(conn, book_id))
+            result["existing_patches"] = had_patches
+            if result["inserted"] and had_patches:
+                extend_plan = repository.preview_extend_patches(conn, book_id)
+                result["patches_replaced"] = sum(
+                    len(entry.get("replaces", [])) for entry in extend_plan
+                )
+                created = repository.extend_patches(conn, book_id)
+                result["patches_created"] = len(created)
+                result["patch_indices"] = [patch.patch_index for patch in created]
+            else:
+                result["patches_created"] = 0
+                result["patches_replaced"] = 0
         # An uploaded EPUB becomes the book's source once its chapters are merged in.
         if uploaded_path is not None and result["inserted"]:
             final_path = Path(stored_path) if stored_path else uploaded_path
@@ -373,6 +394,8 @@ def extend(request: Request, book_id: int, patch_size: int | None = Form(default
     with locked_conn(request) as conn:
         _require_book(conn, book_id)
         try:
+            plan = repository.preview_extend_patches(conn, book_id, patch_size)
+            replaced = sum(len(entry.get("replaces", [])) for entry in plan)
             created = repository.extend_patches(conn, book_id, patch_size)
         except ValueError as error:
             raise HTTPException(status_code=400, detail=str(error))
@@ -381,6 +404,7 @@ def extend(request: Request, book_id: int, patch_size: int | None = Form(default
     return JSONResponse(
         {
             "created": len(created),
+            "replaced": replaced,
             "patch_indices": [patch.patch_index for patch in created],
         }
     )
@@ -773,14 +797,26 @@ def auto_build_range_check(
         _require_book(conn, book_id)
         repository.backfill_chapter_metadata(conn, book_id)
         try:
-            planned = repository.preview_auto_build(conn, book_id, start_chapter, end_chapter, patch_size)
+            plan = repository.preview_auto_build_plan(conn, book_id, start_chapter, end_chapter, patch_size)
         except ValueError as error:
             raise HTTPException(status_code=400, detail=str(error))
 
-    issues = validate_planned_ranges(planned)
+    # Include kept (locked) patches in range validation so gaps intentionally
+    # occupied by a locked patch are not reported as missing chapters.
+    combined = list(plan["patches"]) + [
+        {
+            "patch_index": kept["patch_index"],
+            "chapter_start": kept["chapter_start"],
+            "chapter_end": kept["chapter_end"],
+            "chapter_no_start": kept.get("chapter_no_start"),
+            "chapter_no_end": kept.get("chapter_no_end"),
+        }
+        for kept in plan["kept"]
+    ]
+    issues = validate_planned_ranges(combined)
     return JSONResponse(
         {
-            "planned": len(planned),
+            "planned": len(plan["patches"]),
             "issues": [issue.as_dict() for issue in issues],
             "has_error": any(issue.severity == "error" for issue in issues),
         }

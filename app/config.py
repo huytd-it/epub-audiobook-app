@@ -180,6 +180,11 @@ class Settings(BaseSettings):
     # "no kernel image is available for execution on the device".
     kaggle_machine_shape: str = "NvidiaTeslaT4"
     kaggle_poll_interval_seconds: int = 30
+    # Download each Kaggle-run TTS model once per account into a CPU "model cache"
+    # kernel and attach its output to every TTS kernel (app/kaggle_model_cache.py).
+    kaggle_model_cache: bool = True
+    # How long a TTS job waits for that cache kernel before running without it.
+    kaggle_model_cache_timeout_seconds: int = 900
     # Kaggle GPU notebook sessions are capped; this is the app's own safety timeout for
     # one push->poll cycle, independent of whatever Kaggle currently enforces.
     kaggle_max_session_hours: int = 9

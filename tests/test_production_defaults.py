@@ -269,7 +269,9 @@ def test_production_settings_get_defaults(tmp_path, monkeypatch):
     body = response.json()
     assert body["schema_version"] == 1
     assert body["defaults"]["audio"]["model_id"] == settings.tts_engine
-    assert set(body["defaults"]) == {"audio", "normalization", "video", "youtube", "branding", "intro"}
+    assert set(body["defaults"]) == {"audio", "normalization", "video", "youtube", "branding", "intro", "kaggle"}
+    assert body["defaults"]["kaggle"]["auto_create_video"] is True
+    assert body["defaults"]["kaggle"]["auto_upload_youtube"] is False
 
 
 def test_production_settings_round_trip_the_merge_pauses(tmp_path, monkeypatch):
@@ -610,3 +612,55 @@ def test_book_branding_mode_endpoint(tmp_path, monkeypatch):
                                json={"group": "branding", "mode": "custom"})
     assert response.status_code == 200
     assert response.json()["mode"] == "custom"
+
+
+
+# ---------------------------------------------------------------------------
+# Kaggle export defaults
+# ---------------------------------------------------------------------------
+
+
+def test_kaggle_defaults_apply_to_export_settings_and_book_override(tmp_path, monkeypatch):
+    with _client(monkeypatch, tmp_path) as client:
+        conn = client.app.state.conn
+        inherit_all = {group: True for group in
+                       ("audio", "normalization", "video", "youtube", "branding", "intro", "kaggle")}
+        _insert_book(conn, book_id=1, config={"inherit": inherit_all}, tts_model="edge-tts")
+        initial = client.get("/books/1/export-audio-settings").json()
+        saved = client.post("/production-settings", json={"kaggle": {
+            "model_id": "gtts", "voice_id": "vi", "max_chars": 700,
+            "with_effects": True, "auto_upload_youtube": True,
+        }})
+        assert saved.status_code == 200, saved.text
+        inherited = client.get("/books/1/export-audio-settings").json()
+        override = client.post("/books/1/export-audio-settings", json={
+            "model_id": "omnivoice", "voice_id": "", "max_chars": 900,
+            "with_effects": False, "auto_create_video": True,
+            "auto_upload_youtube": False, "kaggle_account_id": 0,
+        })
+        after = client.get("/books/1/export-audio-settings").json()
+        modes = client.get("/production-settings?book_id=1").json()["modes"]
+
+        # Legacy book (no inherit map, custom audio columns) keeps audio custom
+        # when per-book Kaggle export settings are saved.
+        _insert_book(conn, book_id=2, config={}, tts_model="edge-tts",
+                     tts_voice_id="vi-VN-HoaiMyNeural")
+        legacy_save = client.post("/books/2/export-audio-settings", json={"max_chars": 600})
+        legacy_modes = client.get("/production-settings?book_id=2").json()["modes"]
+
+    assert initial["auto_create_video"] is True
+    assert initial["auto_upload_youtube"] is False
+    assert saved.json()["defaults"]["kaggle"]["auto_create_video"] is True  # upload implies video
+    assert inherited == {
+        "model_id": "gtts", "voice_id": "vi", "max_chars": 700,
+        "with_effects": True, "auto_create_video": True,
+        "auto_upload_youtube": True, "kaggle_account_id": 0,
+    }
+    assert override.status_code == 200, override.text
+    assert after["model_id"] == "omnivoice"
+    assert after["max_chars"] == 900
+    assert modes["kaggle"] == "custom"
+    assert modes["audio"] == "inherit"
+    assert legacy_save.status_code == 200, legacy_save.text
+    assert legacy_modes["kaggle"] == "custom"
+    assert legacy_modes["audio"] == "custom"

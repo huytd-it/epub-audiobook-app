@@ -1,9 +1,8 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import {
   AlertTriangle,
   ArrowLeft,
-  ArrowRight,
   CheckCircle2,
   FileText,
   Film,
@@ -425,6 +424,9 @@ export function BookDetail() {
     maxChars: "1200",
     withEffects: false,
     ttsOptions: {},
+    autoCreateVideo: true,
+    autoUploadYoutube: false,
+    kaggleAccountId: "",
   });
   const [normalization, setNormalization] = useState<NormalizationSettings>({
     numbers: true,
@@ -490,9 +492,10 @@ export function BookDetail() {
   useEffect(() => {
     if (!data) return;
     let cancelled = false;
-    api<{ model_id: string; voice_id: string; max_chars: number; with_effects: boolean }>(
-      `/books/${bookId}/export-audio-settings`
-    )
+    api<{
+      model_id: string; voice_id: string; max_chars: number; with_effects: boolean;
+      auto_create_video?: boolean; auto_upload_youtube?: boolean; kaggle_account_id?: number;
+    }>(`/books/${bookId}/export-audio-settings`)
       .then((saved) => {
         if (cancelled) return;
         setExportSettings({
@@ -501,6 +504,9 @@ export function BookDetail() {
           maxChars: saved.max_chars ? String(saved.max_chars) : "",
           withEffects: saved.with_effects,
           ttsOptions: {},
+          autoCreateVideo: saved.auto_create_video ?? true,
+          autoUploadYoutube: saved.auto_upload_youtube ?? false,
+          kaggleAccountId: saved.kaggle_account_id ? String(saved.kaggle_account_id) : "",
         });
       })
       .catch((err) => !cancelled && showToast(errorText(err)));
@@ -989,36 +995,6 @@ export function BookDetail() {
   const hasBookSource = Boolean(data.book.epub_path);
   const selectionLabel = selectedIds.length ? `${selectedIds.length} patch đã chọn` : "Toàn bộ patch";
 
-  const steps = [
-    {
-      key: "audio" as const,
-      icon: Mic,
-      label: "Âm thanh",
-      detail: `${stats.done}/${patches.length} patch`,
-      done: stats.hasAudio,
-      action: stats.hasAudio ? "Tạo lại" : "Tạo âm thanh",
-      disabled: false,
-    },
-    {
-      key: "video" as const,
-      icon: Film,
-      label: "Video",
-      detail: stats.videos ? `${stats.videos} video` : "Chưa dựng",
-      done: stats.hasVideo,
-      action: stats.hasVideo ? "Dựng lại" : "Dựng video",
-      disabled: !stats.hasAudio,
-    },
-    {
-      key: "youtube" as const,
-      icon: Video,
-      label: "YouTube",
-      detail: stats.uploads ? `${stats.uploads} đã đăng` : "Chưa đăng",
-      done: stats.hasYoutube,
-      action: stats.hasYoutube ? "Đăng lại" : "Upload",
-      disabled: !stats.hasVideo,
-    },
-  ];
-
   const tiles = [
     { icon: FileText, value: data.chapters.length, label: "Chương" },
     { icon: Layers, value: patches.length, label: "Patches" },
@@ -1151,67 +1127,35 @@ export function BookDetail() {
         ))}
       </div>
 
-      {/* Dây chuyền sản xuất: audio → video → YouTube */}
-      <Card>
-        <CardContent className="flex flex-col gap-3 p-4 lg:flex-row lg:items-stretch">
-          {steps.map((step, index) => (
-            <React.Fragment key={step.key}>
-              {index > 0 && (
-                <div className="hidden items-center px-1 text-muted-foreground/40 lg:flex">
-                  <ArrowRight className="h-4 w-4" />
-                </div>
-              )}
-              <div
-                className={cn(
-                  "flex flex-1 items-center gap-3 rounded-md border px-3 py-2.5",
-                  step.done ? "border-emerald-200 bg-emerald-50/50" : "border-border bg-muted/20"
-                )}
-              >
-                <step.icon className={cn("h-4 w-4 shrink-0", step.done ? "text-emerald-600" : "text-muted-foreground")} />
-                <div className="min-w-0 flex-1">
-                  <div className="text-xs font-semibold">{step.label}</div>
-                  <div className="truncate font-mono text-[10px] text-muted-foreground">{step.detail}</div>
-                </div>
-                <Button
-                  size="sm"
-                  variant={step.done ? "outline" : "default"}
-                  disabled={step.disabled || Boolean(running)}
-                  onClick={() => runBatch(step.key)}
-                >
-                  {running === step.key ? "Đang gửi..." : step.action}
-                </Button>
-              </div>
-            </React.Fragment>
-          ))}
-          <div className="flex flex-col items-stretch gap-1 lg:pl-1">
-            <Button
-              variant="ghost"
-              size="sm"
-              className="w-full lg:w-auto"
-              disabled={!stats.hasYoutube || Boolean(running)}
-              title="Dựng lại description từ cấu hình và cập nhật lên các video đã đăng"
-              onClick={openDescriptionUpdate}
-            >
-              <FileText className="h-3.5 w-3.5" /> Description
-            </Button>
-            <Button variant="ghost" size="sm" className="w-full lg:w-auto" onClick={() => openConfig("audio")}>
-              <Settings className="h-3.5 w-3.5" /> Cấu hình
-            </Button>
-          </div>
-        </CardContent>
-      </Card>
-
-      <TabBar<MainTab>
-        value={tab}
-        onChange={setTab}
-        tabs={[
-          { value: "patches", label: "Patches & Export", badge: patches.length },
-          { value: "build", label: "Xây dựng" },
-          { value: "chapters", label: "Mục lục", badge: data.chapters.length },
-          { value: "thumbnail", label: "Thumbnail" },
-          { value: "ai", label: "AI" },
-        ]}
-      />
+      <div className="flex flex-wrap items-center gap-2">
+        <TabBar<MainTab>
+          className="min-w-0 flex-1"
+          value={tab}
+          onChange={setTab}
+          tabs={[
+            { value: "patches", label: "Patches & Export", badge: patches.length },
+            { value: "build", label: "Xây dựng" },
+            { value: "chapters", label: "Mục lục", badge: data.chapters.length },
+            { value: "thumbnail", label: "Thumbnail" },
+            { value: "ai", label: "AI" },
+          ]}
+        />
+        <div className="flex shrink-0 items-center gap-2">
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            disabled={!stats.hasYoutube || Boolean(running)}
+            title="Dựng lại description từ cấu hình và cập nhật lên các video đã đăng"
+            onClick={openDescriptionUpdate}
+          >
+            <FileText className="h-3.5 w-3.5" /> Description
+          </Button>
+          <Button type="button" variant="outline" size="sm" onClick={() => openConfig("audio")}>
+            <Settings className="h-3.5 w-3.5" /> Cấu hình
+          </Button>
+        </div>
+      </div>
 
       {tab === "patches" && (
         <div className="space-y-5">
@@ -1257,6 +1201,7 @@ export function BookDetail() {
         <BuildPanel
           bookId={bookId}
           chapterMax={chapterMax}
+          defaultPatchSize={data.book.patch_size}
           failedCount={stats.failed}
           onMessage={showToast}
           onRefresh={refresh}

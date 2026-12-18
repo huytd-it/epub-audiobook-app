@@ -1,0 +1,210 @@
+"""Kaggle "model cache" kernels: download a TTS model's Hugging Face weights ONCE
+per Kaggle account, keep them as that kernel's output, and attach that output to
+every TTS kernel as an input (``kernel_sources``).
+
+Why not just a cache dir: every TTS run is a new kernel version on a fresh machine,
+so a cache under /kaggle/working never survives to the next run -- it only gets
+saved as multi-GB kernel output. An attached kernel output, on the other hand, is
+mounted read-only under /kaggle/input at start-up with no download at all. The
+notebook (Cell 7) looks for the marker file written here and loads the model from
+that directory; when nothing is attached it falls back to the normal HF download.
+
+Everything here is best-effort: any failure only means the TTS kernel downloads
+the weights from Hugging Face itself, exactly as before, so it never fails a job.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import tempfile
+import threading
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+from app import kaggle_api
+from app.config import settings
+from app.kaggle_api import KernelStatus
+
+logger = logging.getLogger(__name__)
+
+# The notebook's Cell 7 searches /kaggle/input for this file; keep both in sync.
+MARKER_FILE = "epub_tts_model_cache.json"
+CODE_FILE = "epub_tts_model_cache.ipynb"
+
+# Models whose loader takes a local directory as-is (verified per library) and that
+# need no other repo at load time. model_id -> (HF repo, allow_patterns or None).
+CACHED_MODELS: dict[str, tuple[str, list[str] | None]] = {
+    # zerotts.hub.resolve_model_dir: an existing directory is used as-is, nothing is
+    # fetched. Same allow_patterns as zerotts.hub._ALLOW_PATTERNS (voice.bin is a
+    # browser-only duplicate of voice.npz).
+    "zerotts": ("zeroweight-ai/ZeroTTS", [
+        "config.json", "tokenizer.json", "null_voice_emb.npy", "silence_frame.npy",
+        "onnx/*", "onnx/codec/*", "voices/index.json",
+        "voices/*/voice.npz", "voices/*/meta.json", "voices/*/preview.wav",
+    ]),
+}
+
+_STATE_LOCK = threading.Lock()
+
+
+def cache_slug(model_id: str) -> str:
+    return f"epub-tts-model-cache-{model_id}"
+
+
+def _state_path() -> Path:
+    return Path(settings.data_root) / "kaggle_model_cache.json"
+
+
+def _load_state() -> dict:
+    try:
+        return json.loads(_state_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_state(ref: str, entry: dict | None) -> None:
+    with _STATE_LOCK:
+        state = _load_state()
+        if entry is None:
+            state.pop(ref, None)
+        else:
+            state[ref] = entry
+        path = _state_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(state, indent=2), encoding="utf-8")
+        tmp.replace(path)
+
+
+def latest_revision(repo_id: str) -> str | None:
+    """Current commit of the repo's default branch, or None when the Hub is unreachable."""
+    try:
+        from huggingface_hub import HfApi
+
+        return HfApi().model_info(repo_id, token=settings.hf_token or None, timeout=30).sha
+    except Exception as exc:  # network, auth, rate limit: keep whatever cache we have
+        logger.warning("model cache: could not read latest revision of %s: %s", repo_id, exc)
+        return None
+
+
+def build_cache_notebook(package_dir: Path, *, model_id: str, repo_id: str,
+                         revision: str | None, allow_patterns: list[str] | None) -> Path:
+    """Write the one-cell notebook that snapshots the repo into /kaggle/working/<model_id>."""
+    params = {
+        "MODEL_ID": model_id, "REPO_ID": repo_id, "REVISION": revision or "main",
+        "ALLOW_PATTERNS": allow_patterns, "MARKER_FILE": MARKER_FILE,
+    }
+    header = "".join(f"{k} = {v!r}\n" for k, v in params.items())
+    body = '''HF_TOKEN = __HF_TOKEN__ or None
+
+import json, os, shutil, time
+from huggingface_hub import snapshot_download
+
+dest = os.path.join("/kaggle/working", MODEL_ID)
+started = time.time()
+path = snapshot_download(repo_id=REPO_ID, revision=REVISION, local_dir=dest,
+                         allow_patterns=ALLOW_PATTERNS, token=HF_TOKEN)
+# local_dir keeps download metadata under .cache/; it is useless as kernel output.
+shutil.rmtree(os.path.join(dest, ".cache"), ignore_errors=True)
+size = sum(os.path.getsize(os.path.join(r, f)) for r, _, fs in os.walk(dest) for f in fs)
+with open(os.path.join(dest, MARKER_FILE), "w", encoding="utf-8") as fh:
+    json.dump({"model_id": MODEL_ID, "repo_id": REPO_ID, "revision": REVISION,
+               "bytes": size, "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}, fh)
+print(f"Cached {REPO_ID}@{REVISION[:12]} -> {dest}: {size / 1e6:.0f} MB in {time.time() - started:.0f}s")
+'''.replace("__HF_TOKEN__", json.dumps(settings.hf_token or ""))
+    source = (
+        "# EPUB Audiobook App: Hugging Face model cache for the TTS kernels.\n"
+        "# Generated by the app; its output is attached to every TTS kernel as input.\n"
+        + header + body
+    )
+    notebook = {
+        "cells": [{"cell_type": "code", "execution_count": None, "id": "model-cache",
+                   "metadata": {}, "outputs": [], "source": source}],
+        "metadata": {"kernelspec": {"display_name": "Python 3", "language": "python",
+                                    "name": "python3"}},
+        "nbformat": 4, "nbformat_minor": 5,
+    }
+    package_dir.mkdir(parents=True, exist_ok=True)
+    path = package_dir / CODE_FILE
+    path.write_text(json.dumps(notebook, indent=1), encoding="utf-8")
+    return path
+
+
+def _cache_metadata(username: str, slug: str) -> dict:
+    # Title == slug for the same reason as the TTS kernels (see kaggle_tts._kernel_metadata).
+    return {
+        "id": f"{username}/{slug}", "title": slug, "code_file": CODE_FILE,
+        "language": "python", "kernel_type": "notebook", "is_private": True,
+        # CPU only: a download job must not spend the weekly GPU quota.
+        "enable_gpu": False, "enable_internet": True,
+    }
+
+
+def _status(account_ref, ref: str) -> KernelStatus | None:
+    try:
+        return kaggle_api.kernel_status(account_ref, ref)
+    except Exception as exc:  # deleted kernel, never pushed, network
+        logger.info("model cache: status of %s unavailable: %s", ref, exc)
+        return None
+
+
+def kernel_sources_for(ctx, account_ref, username: str, model_id: str, *,
+                       timeout_seconds: float | None = None) -> list[str]:
+    """``kernel_sources`` to attach to a TTS kernel for ``model_id`` ([] = none).
+
+    Reuses this account's cache kernel when it holds the Hub's current revision;
+    otherwise (first run, or the model changed upstream) pushes a new version and
+    waits for it. Never raises."""
+    if not getattr(settings, "kaggle_model_cache", True) or model_id not in CACHED_MODELS:
+        return []
+    try:
+        return _kernel_sources_for(ctx, account_ref, username, model_id, timeout_seconds)
+    except Exception as exc:
+        ctx.log(f"Model cache Kaggle lỗi, kernel TTS sẽ tự tải model từ Hugging Face: {exc}",
+                level=logging.WARNING)
+        return []
+
+
+def _kernel_sources_for(ctx, account_ref, username, model_id, timeout_seconds) -> list[str]:
+    repo_id, allow = CACHED_MODELS[model_id]
+    ref = f"{username}/{cache_slug(model_id)}"
+    recorded = _load_state().get(ref) or {}
+    latest = latest_revision(repo_id)
+    wanted = latest or recorded.get("revision")
+
+    if recorded.get("revision") and recorded["revision"] == wanted:
+        if _status(account_ref, ref) == KernelStatus.COMPLETE:
+            ctx.log(f"Dùng model cache {ref} ({repo_id}@{wanted[:12]}), không tải lại model")
+            return [ref]
+        ctx.log(f"Model cache {ref} không còn dùng được; tạo lại")
+        _save_state(ref, None)
+
+    reason = "chưa có" if not recorded else f"model đổi revision {str(recorded.get('revision'))[:12]} -> {str(wanted)[:12]}"
+    ctx.log(f"Model cache {ref} {reason}: push kernel CPU tải {repo_id} (chỉ lần này)")
+    with tempfile.TemporaryDirectory(prefix="kaggle-model-cache-") as tmp:
+        build_cache_notebook(Path(tmp), model_id=model_id, repo_id=repo_id,
+                             revision=wanted, allow_patterns=allow)
+        pushed = kaggle_api.push_kernel(account_ref, Path(tmp), _cache_metadata(username, cache_slug(model_id)))
+
+    deadline = time.monotonic() + (timeout_seconds or settings.kaggle_model_cache_timeout_seconds)
+    status = None
+    while time.monotonic() < deadline:
+        if ctx.should_cancel():
+            return []
+        status = _status(account_ref, pushed)
+        if status is not None and status not in (KernelStatus.QUEUED, KernelStatus.RUNNING):
+            break
+        end = time.monotonic() + min(15, settings.kaggle_poll_interval_seconds)
+        while time.monotonic() < end:
+            time.sleep(1)
+            ctx.heartbeat()
+    if status != KernelStatus.COMPLETE:
+        ctx.log(f"Model cache {pushed} chưa xong ({status.value if status else 'không rõ'}); "
+                "lần này kernel TTS tự tải model", level=logging.WARNING)
+        return []
+    _save_state(ref, {"revision": wanted, "repo_id": repo_id,
+                      "built_at": datetime.now(timezone.utc).isoformat()})
+    ctx.log(f"Model cache {pushed} sẵn sàng; gắn vào kernel TTS")
+    return [pushed]

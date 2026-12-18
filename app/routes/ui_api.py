@@ -126,7 +126,16 @@ def book(request: Request, book_id: int):
         row = repository.get_book(conn, book_id)
         if row is None:
             raise HTTPException(404, "Không tìm thấy sách")
-        patches = [asdict(item) for item in repository.list_patches(conn, book_id)]
+        lock_reasons = repository.patch_lock_reasons(conn, book_id)
+        changed_map = repository.patch_content_changed_map(conn, book_id)
+        patches = []
+        for item in repository.list_patches(conn, book_id):
+            entry = asdict(item)
+            entry["locked"] = item.id in lock_reasons
+            entry["lock_reason"] = lock_reasons.get(item.id)
+            entry["content_changed"] = item.id in changed_map
+            entry["content_change_reason"] = changed_map.get(item.id)
+            patches.append(entry)
         chapters = [asdict(item) for item in repository.list_chapters(conn, book_id)]
         rules = [asdict(item) for item in repository.list_replace_rules(conn, book_id)]
         last_error = repository.get_last_error_for_book(conn, book_id)

@@ -125,6 +125,9 @@ class Patch:
     source_snapshot_json: str | None = None
     source_stale_at: str | None = None
     source_stale_reason: str | None = None
+    # Số chương/patch mong muốn khi tạo patch này (cho phép các khoảng custom
+    # như 10 chương/patch rồi 50 chương/patch). NULL = dùng book.patch_size.
+    patch_size: int | None = None
 
 
 @dataclass

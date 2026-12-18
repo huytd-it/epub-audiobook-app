@@ -31,7 +31,7 @@ from app import audio_merge
 from app.config import settings
 from app.normalization import NormalizationOptions
 
-GROUPS = ("audio", "normalization", "video", "youtube", "branding", "intro")
+GROUPS = ("audio", "normalization", "video", "youtube", "branding", "intro", "kaggle")
 
 DEFAULT_INTRO_CONFIG = {
     "channel_name": "",
@@ -63,6 +63,19 @@ DEFAULT_AUDIO_CONFIG = {
 
 MIN_PAUSE_MS = 0
 MAX_PAUSE_MS = 30000
+
+# Export Colab / Kaggle (managed Kaggle CLI batches). These settings drive the
+# ExportPanel form on the book page and the kaggle_tts export route.
+DEFAULT_KAGGLE_CONFIG = {
+    "model_id": "omnivoice",
+    "voice_id": "",
+    "max_chars": 1200,
+    "with_effects": False,
+    "auto_create_video": True,
+    "auto_upload_youtube": False,
+    # 0 = let the backend pick an idle Kaggle account.
+    "kaggle_account_id": 0,
+}
 
 # The CUSTOM audio fallback at book level (a custom book with NULL tts columns)
 # stays "edge-tts" — the value GET /books/{id}/audio-settings always exposed.
@@ -191,6 +204,38 @@ def validate_audio_config(config) -> dict:
     }
 
 
+def validate_kaggle_config(config) -> dict:
+    """Validate the Export Colab / Kaggle block (group ``kaggle``)."""
+    if not isinstance(config, dict):
+        raise ValueError("kaggle config must be an object")
+    model_id = str(config.get("model_id") or DEFAULT_KAGGLE_CONFIG["model_id"]).strip()
+    from app.tts_engine import resolve_engine_id
+    try:
+        model_id = resolve_engine_id(model_id)
+    except ValueError as exc:
+        raise ValueError(str(exc)) from exc
+    voice_id = str(config.get("voice_id") or "").strip()
+    try:
+        max_chars = max(0, int(config.get("max_chars", DEFAULT_KAGGLE_CONFIG["max_chars"])))
+    except (TypeError, ValueError) as exc:
+        raise ValueError("max_chars must be a non-negative integer") from exc
+    auto_upload_youtube = _flag(config.get("auto_upload_youtube", False), False)
+    auto_create_video = _flag(config.get("auto_create_video", True), True) or auto_upload_youtube
+    try:
+        account_id = max(0, int(config.get("kaggle_account_id") or 0))
+    except (TypeError, ValueError):
+        account_id = 0
+    return {
+        "model_id": model_id,
+        "voice_id": voice_id,
+        "max_chars": max_chars,
+        "with_effects": _flag(config.get("with_effects", False), False),
+        "auto_create_video": auto_create_video,
+        "auto_upload_youtube": auto_upload_youtube,
+        "kaggle_account_id": account_id,
+    }
+
+
 def validate_normalization_config(config) -> dict:
     if not isinstance(config, dict):
         raise ValueError("normalization config must be an object")
@@ -311,6 +356,8 @@ def _group_validator(group: str):
         return validate_branding_config
     if group == "intro":
         return validate_intro_config
+    if group == "kaggle":
+        return validate_kaggle_config
     return validate_youtube_config
 
 
@@ -429,6 +476,14 @@ def _columns_suggest_custom(book, group: str) -> bool:
             and int(getattr(book, "video_fps", 30) or 30) == 30
             and (getattr(book, "default_image_animation", "none") or "none") == "none"
         )
+    if group == "kaggle":
+        # Legacy export settings saved straight into the book columns stay custom.
+        return bool(
+            getattr(book, "export_tts_model", None) is not None
+            or getattr(book, "export_tts_voice_id", None) is not None
+            or getattr(book, "export_tts_max_chars", None) is not None
+            or getattr(book, "export_tts_with_effects", 0)
+        )
     return False
 
 
@@ -487,6 +542,50 @@ def save_book_branding_config(conn: sqlite3.Connection, book_id: int, branding: 
     conn.execute(
         "UPDATE book SET automation_config = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
         (json.dumps(raw), book_id),
+    )
+    return validated
+
+
+def _valid_kaggle_account_id(conn: sqlite3.Connection, value) -> int:
+    try:
+        account_id = int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+    if account_id <= 0:
+        return 0
+    try:
+        row = conn.execute("SELECT status FROM kaggle_account WHERE id = ?", (account_id,)).fetchone()
+    except sqlite3.Error:
+        return 0
+    if row is None or row["status"] == "disabled":
+        return 0
+    return account_id
+
+
+def save_book_kaggle_config(conn: sqlite3.Connection, book_id: int, config: dict) -> dict:
+    """Persist per-book Export Colab / Kaggle settings and pin the group custom."""
+    from app import repository
+
+    validated = validate_kaggle_config(config)
+    book = repository.get_book(conn, book_id)
+    if book is None:
+        raise ValueError("book not found")
+    raw = _json_object(getattr(book, "automation_config", None), {})
+    if not isinstance(raw.get("inherit"), (dict, bool)):
+        # Materialise the legacy modes before adding the authoritative inherit
+        # map so pinning kaggle custom does not silently flip other groups
+        # (e.g. legacy audio columns) back to inherit.
+        legacy_modes = {group: get_group_mode(raw, group, book=book) for group in GROUPS}
+        raw["inherit"] = {group: legacy_modes[group] == "inherit" for group in GROUPS}
+    raw["kaggle"] = validated
+    set_group_mode(raw, "kaggle", "custom")
+    conn.execute(
+        """UPDATE book
+              SET export_tts_model=?, export_tts_voice_id=?, export_tts_max_chars=?,
+                  export_tts_with_effects=?, automation_config=?, updated_at=CURRENT_TIMESTAMP
+            WHERE id=?""",
+        (validated["model_id"], validated["voice_id"] or None, validated["max_chars"],
+         int(validated["with_effects"]), json.dumps(raw), book_id),
     )
     return validated
 
@@ -591,6 +690,31 @@ def get_effective_audio_config(conn: sqlite3.Connection, book) -> dict:
         "chunk_pause_ms": validate_pause_ms(stored.get("chunk_pause_ms"), audio_merge.DEFAULT_CHUNK_PAUSE_MS),
         "chapter_pause_ms": validate_pause_ms(stored.get("chapter_pause_ms"), audio_merge.DEFAULT_CHAPTER_PAUSE_MS),
     }
+
+
+def get_effective_kaggle_config(conn: sqlite3.Connection, book) -> dict:
+    """Resolved Export Colab / Kaggle config: global defaults -> per-book override."""
+    config = parse_book_config(book)
+    if get_group_mode(config, "kaggle", book=book) == "inherit":
+        result = _global_group(conn, "kaggle")
+    else:
+        stored = config.get("kaggle") if isinstance(config.get("kaggle"), dict) else {}
+        max_chars_raw = getattr(book, "export_tts_max_chars", None)
+        candidate = {
+            **DEFAULT_KAGGLE_CONFIG,
+            **stored,
+            "model_id": getattr(book, "export_tts_model", None) or DEFAULT_KAGGLE_CONFIG["model_id"],
+            "voice_id": getattr(book, "export_tts_voice_id", None) or "",
+            "max_chars": max_chars_raw if max_chars_raw is not None else DEFAULT_KAGGLE_CONFIG["max_chars"],
+            "with_effects": bool(getattr(book, "export_tts_with_effects", 0)),
+        }
+        try:
+            result = validate_kaggle_config(candidate)
+        except ValueError:
+            result = copy.deepcopy(DEFAULT_KAGGLE_CONFIG)
+    result = dict(result)
+    result["kaggle_account_id"] = _valid_kaggle_account_id(conn, result.get("kaggle_account_id"))
+    return result
 
 
 def get_effective_normalization_config(conn: sqlite3.Connection, book) -> dict:
@@ -728,6 +852,8 @@ def _effective_group(conn: sqlite3.Connection, book, group: str) -> dict:
         return get_effective_branding_config(conn, book)
     if group == "intro":
         return get_effective_intro_config(conn, book)
+    if group == "kaggle":
+        return get_effective_kaggle_config(conn, book)
     return get_effective_youtube_config(conn, book)
 
 
@@ -768,6 +894,10 @@ def _apply_values_to_book(conn: sqlite3.Connection, book, group: str, values: di
         return
     if group == "intro":
         save_book_intro_config(conn, book.id, {**base, **values})
+        conn.commit()
+        return
+    if group == "kaggle":
+        save_book_kaggle_config(conn, book.id, {**base, **values})
         conn.commit()
         return
     save_book_branding_config(conn, book.id, {**base, **values})

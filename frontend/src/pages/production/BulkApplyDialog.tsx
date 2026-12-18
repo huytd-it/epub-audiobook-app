@@ -55,6 +55,12 @@ const SECTION_DEFS: Partial<Record<ProductionGroup, { label: string; match: (key
     { label: "Độ dài chunk & hiệu ứng", match: (k) => k === "max_chars" || k === "with_effects" },
     { label: "Khoảng lặng khi ghép", match: (k) => k.endsWith("_pause_ms") },
   ],
+  kaggle: [
+    { label: "TTS model & voice", match: (k) => ["model_id", "voice_id"].includes(k) },
+    { label: "Độ dài chunk & hiệu ứng", match: (k) => k === "max_chars" || k === "with_effects" },
+    { label: "Tự động dựng video / upload YouTube", match: (k) => k.startsWith("auto_") },
+    { label: "Tài khoản Kaggle", match: (k) => k === "kaggle_account_id" },
+  ],
 };
 
 const KEY_LABELS: Record<string, string> = {
@@ -85,6 +91,10 @@ const KEY_LABELS: Record<string, string> = {
   logo: "Logo",
   frame: "Ảnh khung",
   targets: "Phạm vi áp dụng (thumbnail/podcast/video)",
+  tts_options: "Tuỳ chọn model TTS",
+  auto_create_video: "Tự động dựng video",
+  auto_upload_youtube: "Tự động upload YouTube",
+  kaggle_account_id: "Tài khoản Kaggle",
 };
 
 /** Khóa YouTube gắn với kênh của từng sách — backend bỏ qua khi áp hàng loạt. */

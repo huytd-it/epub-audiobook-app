@@ -13,6 +13,7 @@ import sqlite3
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 from app.audio_merge import cleanup_chunk_dir
 from app.chunk_store import (
@@ -457,6 +458,8 @@ def update_chapter(
         values,
     )
     conn.commit()
+    if text is not None and cur.rowcount > 0:
+        _mark_patch_content_changed(conn, book_id, {chapter_index: text_hash(text)})
     return cur.rowcount > 0
 
 
@@ -597,6 +600,186 @@ def get_patch(conn: sqlite3.Connection, patch_id: int) -> Patch | None:
     return _patch_from_row(row) if row else None
 
 
+def _pipeline_row_has_video(row) -> bool:
+    """True when a patch_pipeline row already owns (or is producing) a video."""
+    if row is None:
+        return False
+    stage = str(row["stage"] or "").strip().lower()
+    video_status = str(row["video_status"] or "").strip().lower()
+    if row["video_path"]:
+        return True
+    if video_status in {"done", "processing", "queued", "rendering", "rerendering"}:
+        return True
+    if stage in {"upload", "video_done", "thumbnail_setting", "playlist", "published"}:
+        return True
+    return False
+
+
+def patch_lock_reasons(conn: sqlite3.Connection, book_id: int) -> dict[int, str]:
+    """Patches that must be preserved by a rebuild/regroup.
+
+    Any patch that has entered the video/publish pipeline (even if its video is still
+    queued/rendering or failed after starting), already has a video file/row, or has
+    an active job is locked. A force build never deletes or regroups it; it can still
+    be recreated individually from its own patch row.
+    """
+    rows = conn.execute(
+        """SELECT p.id, p.patch_index, p.status, pp.patch_id AS pipeline_id, pp.stage,
+                  pp.video_status, pp.video_path
+             FROM patch p
+             LEFT JOIN patch_pipeline pp ON pp.patch_id = p.id
+            WHERE p.book_id = ?""",
+        (book_id,),
+    ).fetchall()
+    video_patch_ids: set[int] = set()
+    try:
+        video_patch_ids = {
+            row["patch_id"]
+            for row in conn.execute(
+                "SELECT DISTINCT patch_id FROM videos WHERE patch_id IS NOT NULL"
+            )
+        }
+    except sqlite3.Error:
+        video_patch_ids = set()
+    active_job_patch_ids: set[int] = set()
+    active_job_types: dict[int, str] = {}
+    try:
+        job_rows = conn.execute(
+            """SELECT job_type, payload_json FROM job
+                WHERE status IN ('pending', 'running', 'cancelling')
+                  AND payload_json LIKE '%patch_id%'"""
+        ).fetchall()
+    except sqlite3.Error:
+        job_rows = []
+    for job_row in job_rows:
+        try:
+            payload = json.loads(job_row["payload_json"] or "{}")
+        except (TypeError, json.JSONDecodeError):
+            continue
+        if not isinstance(payload, dict):
+            continue
+        ids: list[int] = []
+        if isinstance(payload.get("patch_id"), int):
+            ids.append(payload["patch_id"])
+        if isinstance(payload.get("patch_ids"), list):
+            ids.extend(value for value in payload["patch_ids"] if isinstance(value, int))
+        for patch_id in ids:
+            active_job_patch_ids.add(patch_id)
+            active_job_types.setdefault(patch_id, str(job_row["job_type"] or ""))
+    reasons: dict[int, str] = {}
+    for row in rows:
+        patch_id = row["id"]
+        has_video_file = (
+            get_patch_video_path(book_id, row["patch_index"]).is_file()
+            or _legacy_patch_video_path(book_id, patch_id).is_file()
+        )
+        if row["status"] == "processing":
+            reasons[patch_id] = "Đang tổng hợp audio — không thể gộp/xóa"
+        elif has_video_file or patch_id in video_patch_ids:
+            reasons[patch_id] = "Đã có video — chỉ có thể tạo lại riêng patch này"
+        elif row["pipeline_id"] is not None:
+            stages = str(row["stage"] or "").lower()
+            if row["video_path"] or row["video_status"] == "done" or stages in {
+                "upload", "video_done", "thumbnail_setting", "playlist", "published"
+            }:
+                reasons[patch_id] = "Đã có video — chỉ có thể tạo lại riêng patch này"
+            else:
+                reasons[patch_id] = "Đã vào quy trình video — chỉ có thể tạo lại riêng patch này"
+        elif patch_id in active_job_patch_ids:
+            job_type = active_job_types.get(patch_id, "")
+            reasons[patch_id] = (
+                "Đang dựng/đăng video — không thể gộp/xóa"
+                if "video" in job_type or "publish" in job_type or "upload" in job_type
+                else "Đang xử lý — không thể gộp/xóa"
+            )
+    return reasons
+
+
+def _mark_patch_content_changed(
+    conn: sqlite3.Connection, book_id: int, changed: dict[int, str]
+) -> list[dict]:
+    """Mark patches whose stored source snapshot differs from new chapter hashes.
+
+    Only patches that already captured a snapshot (i.e. had audio rendered) can be
+    compared; patches without a snapshot have no baseline and are left alone.
+    """
+    if not changed:
+        return []
+    stale: list[dict] = []
+    now = _now()
+    for patch in list_patches(conn, book_id):
+        try:
+            snapshot = json.loads(patch.source_snapshot_json or "{}")
+        except (TypeError, json.JSONDecodeError):
+            snapshot = {}
+        if not isinstance(snapshot, dict) or not snapshot:
+            continue
+        hits: list[int] = []
+        for index in range(patch.chapter_start, patch.chapter_end + 1):
+            new_hash = changed.get(index)
+            if not new_hash:
+                continue
+            old_hash = snapshot.get(str(index))
+            if old_hash and old_hash != new_hash:
+                hits.append(index)
+        if not hits:
+            continue
+        reason = (
+            f"{len(hits)} chương đã đổi nội dung sau khi tạo audio: "
+            + ", ".join(str(index + 1) for index in hits[:10])
+            + ("…" if len(hits) > 10 else "")
+        )
+        conn.execute(
+            "UPDATE patch SET source_stale_at = ?, source_stale_reason = ? WHERE id = ?",
+            (now, reason, patch.id),
+        )
+        stale.append({"patch_id": patch.id, "patch_index": patch.patch_index, "reason": reason})
+    if stale:
+        conn.commit()
+    return stale
+
+
+def patch_content_changed_map(conn: sqlite3.Connection, book_id: int) -> dict[int, str]:
+    """Reason per patch whose current chapter content differs from its audio snapshot."""
+    current: dict[int, str] = {}
+    for row in conn.execute(
+        "SELECT chapter_index, platform_hash, text_hash FROM chapter WHERE book_id = ?",
+        (book_id,),
+    ):
+        current[row["chapter_index"]] = row["platform_hash"] or row["text_hash"] or ""
+    result: dict[int, str] = {}
+    for patch in list_patches(conn, book_id):
+        if patch.source_stale_at:
+            result[patch.id] = patch.source_stale_reason or "Nội dung chương đã thay đổi sau khi tạo audio"
+            continue
+        try:
+            snapshot = json.loads(patch.source_snapshot_json or "{}")
+        except (TypeError, json.JSONDecodeError):
+            snapshot = {}
+        if not isinstance(snapshot, dict) or not snapshot:
+            continue
+        hits: list[int] = []
+        for key, old_hash in snapshot.items():
+            if not old_hash:
+                continue
+            try:
+                index = int(key)
+            except (TypeError, ValueError):
+                continue
+            if not (patch.chapter_start <= index <= patch.chapter_end):
+                continue
+            new_hash = current.get(index)
+            if new_hash and new_hash != old_hash:
+                hits.append(index)
+        if hits:
+            result[patch.id] = (
+                f"{len(hits)} chương đã đổi nội dung sau khi tạo audio: "
+                + ", ".join(str(index + 1) for index in sorted(hits)[:10])
+                + ("…" if len(hits) > 10 else "")
+            )
+    return result
+
+
 def claim_next_pending_patch(conn: sqlite3.Connection) -> Patch | None:
     row = _claim_next(conn, "patch", "patch_index")
     return _patch_from_row(row) if row else None
@@ -614,12 +797,19 @@ def mark_patch_done(conn: sqlite3.Connection, patch_id: int, audio_path: str) ->
     snapshot = "{}"
     if patch is not None:
         rows = conn.execute(
-            "SELECT chapter_index, platform_hash FROM chapter "
+            "SELECT chapter_index, platform_hash, text_hash, text FROM chapter "
             "WHERE book_id = ? AND chapter_index BETWEEN ? AND ?",
             (patch.book_id, patch.chapter_start, patch.chapter_end),
         ).fetchall()
         snapshot = json.dumps(
-            {str(row["chapter_index"]): (row["platform_hash"] or "") for row in rows},
+            {
+                str(row["chapter_index"]): (
+                    row["platform_hash"]
+                    or row["text_hash"]
+                    or (text_hash(row["text"] or "") if row["text"] else "")
+                )
+                for row in rows
+            },
             ensure_ascii=False,
         )
     _update_status(
@@ -1521,6 +1711,8 @@ def rebuild_patches(
             if p.image_path:
                 Path(p.image_path).unlink(missing_ok=True)
             _delete_chunk_dir(book_id, p.patch_index, p.id)
+    book = get_book(conn, book_id)
+    book_patch_size = (book.patch_size if book is not None else None) or 10
     conn.execute("DELETE FROM patch WHERE book_id = ?", (book_id,))
     now = _now()
     patch_rows = []
@@ -1536,12 +1728,14 @@ def rebuild_patches(
         ).fetchone()["c"]
         chunk_count = max(1, math.ceil(total_chars / _TTS_MAX_CHARS))
         no_start, no_end = chapter_no_range(conn, book_id, start, end)
-        patch_rows.append((book_id, idx, start, end, no_start, no_end, name, chunk_count, now, now))
+        patch_rows.append(
+            (book_id, idx, start, end, no_start, no_end, name, book_patch_size, chunk_count, now, now)
+        )
     conn.executemany(
         """INSERT INTO patch (book_id, patch_index, chapter_start, chapter_end,
-                               chapter_no_start, chapter_no_end, name,
+                               chapter_no_start, chapter_no_end, name, patch_size,
                                chunk_count, status, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)""",
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)""",
         patch_rows,
     )
     conn.execute(
@@ -1750,15 +1944,68 @@ def build_patch_chunk_plan(
 # ---------------------------------------------------------------------------
 
 
-def preview_auto_build(
+def _planned_patch_entry(
+    conn: sqlite3.Connection,
+    book_id: int,
+    start: int,
+    end: int,
+    patch_index: int,
+    patch_size: int | None = None,
+) -> dict:
+    row = conn.execute(
+        "SELECT title FROM chapter WHERE book_id = ? AND chapter_index = ?",
+        (book_id, start),
+    ).fetchone()
+    total_chars = conn.execute(
+        "SELECT COALESCE(SUM(char_count), 0) AS c FROM chapter WHERE book_id = ? AND chapter_index BETWEEN ? AND ?",
+        (book_id, start, end),
+    ).fetchone()["c"]
+    no_start, no_end = chapter_no_range(conn, book_id, start, end)
+    return {
+        "patch_index": patch_index,
+        "chapter_start": start,
+        "chapter_end": end,
+        "chapter_no_start": no_start,
+        "chapter_no_end": no_end,
+        "name": row["title"] if row else "",
+        "chunk_count": max(1, math.ceil(total_chars / _TTS_MAX_CHARS)),
+        "patch_size": patch_size,
+    }
+
+
+def _patch_plan_dict(
+    conn: sqlite3.Connection, book_id: int, patch, lock_reason: str | None = None
+) -> dict:
+    chapter_count = conn.execute(
+        """SELECT COUNT(*) AS c FROM chapter
+            WHERE book_id = ? AND is_excluded = 0 AND chapter_index BETWEEN ? AND ?""",
+        (book_id, patch.chapter_start, patch.chapter_end),
+    ).fetchone()["c"]
+    entry = {
+        "id": patch.id,
+        "patch_index": patch.patch_index,
+        "chapter_start": patch.chapter_start,
+        "chapter_end": patch.chapter_end,
+        "chapter_no_start": patch.chapter_no_start,
+        "chapter_no_end": patch.chapter_no_end,
+        "name": patch.name,
+        "chapter_count": chapter_count,
+        "patch_size": patch.patch_size,
+        "status": patch.status,
+        "has_audio": patch.status == "done",
+    }
+    if lock_reason is not None:
+        entry["lock_reason"] = lock_reason
+    return entry
+
+
+def _resolve_auto_build_range(
     conn: sqlite3.Connection,
     book_id: int,
     start_chapter: int,
     end_chapter: int | None = None,
     patch_size: int | None = None,
-) -> list[dict]:
-    """Compute planned patches without writing to DB. Returns list of
-    {patch_index, chapter_start, chapter_end, chunk_count} dicts."""
+) -> tuple[int, int, int]:
     book = get_book(conn, book_id)
     if book is None:
         raise ValueError(f"book {book_id} not found")
@@ -1793,38 +2040,337 @@ def preview_auto_build(
            ORDER BY chapter_index""",
         (book_id, start_chapter, end_chapter),
     ).fetchall()
-    included = [r["chapter_index"] for r in rows]
-    if not included:
+    if not rows:
         raise ValueError(f"no included chapters in range [{start_chapter}, {end_chapter}]")
+    return start_chapter, end_chapter, patch_size
 
-    ranges: list[tuple[int, int]] = []
-    for i in range(0, len(included), patch_size):
-        chunk = included[i : i + patch_size]
-        ranges.append((chunk[0], chunk[-1]))
 
-    result: list[dict] = []
-    for idx, (start, end) in enumerate(ranges):
-        row = conn.execute(
-            "SELECT title FROM chapter WHERE book_id = ? AND chapter_index = ?",
-            (book_id, start),
-        ).fetchone()
-        name = row["title"] if row else ""
-        total_chars = conn.execute(
-            "SELECT COALESCE(SUM(char_count), 0) AS c FROM chapter WHERE book_id = ? AND chapter_index BETWEEN ? AND ?",
-            (book_id, start, end),
-        ).fetchone()["c"]
-        chunk_count = max(1, math.ceil(total_chars / _TTS_MAX_CHARS))
-        no_start, no_end = chapter_no_range(conn, book_id, start, end)
-        result.append({
-            "patch_index": idx,
-            "chapter_start": start,
-            "chapter_end": end,
-            "chapter_no_start": no_start,
-            "chapter_no_end": no_end,
-            "name": name,
-            "chunk_count": chunk_count,
-        })
-    return result
+def _plan_auto_build_for(
+    conn: sqlite3.Connection,
+    book_id: int,
+    existing: list,
+    lock_reasons: dict[int, str],
+    start_chapter: int,
+    end_chapter: int,
+    patch_size: int,
+) -> dict:
+    """Plan a safe rebuild for a normalized range against a given patch list."""
+    locked_patches = [patch for patch in existing if patch.id in lock_reasons]
+    blocked_patch = (
+        max(locked_patches, key=lambda patch: patch.chapter_end) if locked_patches else None
+    )
+    blocked_end = blocked_patch.chapter_end if blocked_patch is not None else None
+
+    # Block the whole chapter prefix up to the largest video/locked patch: unlocked
+    # patches sitting before/between video patches are preserved too, so middle
+    # chapters can never be swept into a new larger patch after the locked range.
+    protected_prefix = [
+        patch for patch in existing
+        if blocked_end is not None and patch.chapter_start <= blocked_end
+    ]
+    protected_ids = {patch.id for patch in protected_prefix}
+    kept = protected_prefix
+    unlocked = [patch for patch in existing if patch.id not in protected_ids]
+    kept_reasons: dict[int, str] = {}
+    for patch in kept:
+        kept_reasons[patch.id] = lock_reasons.get(patch.id) or (
+            f"Nằm trong vùng khóa tới patch #{blocked_patch.patch_index + 1} có video — giữ nguyên"
+            if blocked_patch is not None
+            else ""
+        )
+
+    eff_start, eff_end = start_chapter, end_chapter
+    if blocked_end is not None and eff_start <= blocked_end:
+        eff_start = blocked_end + 1
+
+    if eff_start > eff_end:
+        return {
+            "patches": [],
+            "kept": [
+                _patch_plan_dict(conn, book_id, patch, kept_reasons.get(patch.id))
+                for patch in kept
+                if patch.chapter_end >= start_chapter and patch.chapter_start <= end_chapter
+            ],
+            "replaced": [],
+            "effective_start": eff_start,
+            "effective_end": eff_end,
+            "replaced_ids": [],
+            "blocked_end_chapter": blocked_end,
+            "blocked_patch_index": blocked_patch.patch_index if blocked_patch is not None else None,
+        }
+
+    while True:
+        expanded = False
+        for patch in unlocked:
+            if patch.chapter_end < eff_start or patch.chapter_start > eff_end:
+                continue
+            if patch.chapter_start < eff_start and patch.chapter_start > (
+                blocked_end if blocked_end is not None else -1
+            ):
+                eff_start = patch.chapter_start
+                expanded = True
+            if patch.chapter_end > eff_end:
+                eff_end = patch.chapter_end
+                expanded = True
+        if not expanded:
+            break
+
+    replaced = [
+        patch for patch in unlocked
+        if not (patch.chapter_end < eff_start or patch.chapter_start > eff_end)
+    ]
+
+    included_rows = conn.execute(
+        """SELECT chapter_index FROM chapter
+           WHERE book_id = ? AND is_excluded = 0
+             AND chapter_index >= ? AND chapter_index <= ?
+           ORDER BY chapter_index""",
+        (book_id, eff_start, eff_end),
+    ).fetchall()
+    included = [row["chapter_index"] for row in included_rows]
+
+    locked_in_range = sorted(
+        (
+            (max(patch.chapter_start, eff_start), min(patch.chapter_end, eff_end))
+            for patch in kept
+            if patch.chapter_end >= eff_start and patch.chapter_start <= eff_end
+        ),
+        key=lambda pair: pair[0],
+    )
+    locked_set: set[int] = set()
+    for lo, hi in locked_in_range:
+        locked_set.update(range(lo, hi + 1))
+
+    target = [index for index in included if index not in locked_set]
+
+    # Split the target chapters around locked patches so a rebuilt patch never
+    # spans across a locked patch.
+    segments: list[list[int]] = []
+    cursor = eff_start
+    for lo, hi in locked_in_range:
+        if hi < cursor:
+            continue
+        if lo > cursor:
+            seg = [index for index in target if cursor <= index < lo]
+            if seg:
+                segments.append(seg)
+        cursor = max(cursor, hi + 1)
+    if cursor <= eff_end:
+        seg = [index for index in target if index >= cursor]
+        if seg:
+            segments.append(seg)
+
+    planned_ranges: list[tuple[int, int]] = []
+    for seg in segments:
+        for offset in range(0, len(seg), patch_size):
+            chunk = seg[offset : offset + patch_size]
+            planned_ranges.append((chunk[0], chunk[-1]))
+
+    free_indices = sorted(patch.patch_index for patch in replaced)
+    next_index = max((patch.patch_index for patch in existing), default=-1) + 1
+    planned: list[dict] = []
+    for start, end in planned_ranges:
+        if free_indices:
+            idx = free_indices.pop(0)
+        else:
+            idx = next_index
+            next_index += 1
+        entry = _planned_patch_entry(conn, book_id, start, end, idx, patch_size)
+        entry["replaces"] = sorted(
+            patch.patch_index for patch in replaced
+            if not (patch.chapter_end < start or patch.chapter_start > end)
+        )
+        planned.append(entry)
+
+    return {
+        "patches": planned,
+        "kept": [
+            _patch_plan_dict(conn, book_id, patch, kept_reasons.get(patch.id))
+            for patch in kept
+            if patch.chapter_end >= start_chapter and patch.chapter_start <= end_chapter
+        ],
+        "replaced": [
+            _patch_plan_dict(conn, book_id, patch) for patch in replaced
+        ],
+        "effective_start": eff_start,
+        "effective_end": eff_end,
+        "replaced_ids": [patch.id for patch in replaced],
+        "blocked_end_chapter": blocked_end,
+        "blocked_patch_index": blocked_patch.patch_index if blocked_patch is not None else None,
+    }
+
+
+def preview_auto_build_plan(
+    conn: sqlite3.Connection,
+    book_id: int,
+    start_chapter: int,
+    end_chapter: int | None = None,
+    patch_size: int | None = None,
+) -> dict:
+    """Plan a safe rebuild without writing to DB.
+
+    - Patches with a video (or currently processing) are *kept* untouched; the whole
+      chapter prefix up to the largest locked patch is protected.
+    - Other existing patches overlapping the range are replaced, and the range is
+      widened to cover any of those patches fully so no chapter is orphaned.
+    - New patches are grouped by *patch_size*, split at locked patch boundaries.
+    """
+    start_chapter, end_chapter, patch_size = _resolve_auto_build_range(
+        conn, book_id, start_chapter, end_chapter, patch_size
+    )
+    existing = list_patches(conn, book_id)
+    lock_reasons = patch_lock_reasons(conn, book_id)
+    return _plan_auto_build_for(
+        conn, book_id, existing, lock_reasons, start_chapter, end_chapter, patch_size
+    )
+
+
+def preview_auto_build_ranges_plan(
+    conn: sqlite3.Connection,
+    book_id: int,
+    ranges: list[dict],
+) -> dict:
+    """Simulate applying several build ranges sequentially and return one row per range.
+
+    Every configured range is resolved against the virtual patch list left by the
+    previous range, mirroring exactly what the sequential build endpoint does.
+    """
+    if not ranges:
+        raise ValueError("ranges must not be empty")
+    book = get_book(conn, book_id)
+    if book is None:
+        raise ValueError(f"book {book_id} not found")
+    real_existing = list_patches(conn, book_id)
+    lock_reasons = patch_lock_reasons(conn, book_id)
+    virtual_existing: list = list(real_existing)
+    next_synthetic_id = min((patch.id for patch in real_existing), default=0) - 1
+    entries_by_index: dict[int, dict] = {}
+    range_results: list[dict] = []
+    blocked_end: int | None = None
+    blocked_patch_index: int | None = None
+
+    for index, raw in enumerate(ranges):
+        raw_start = raw.get("start_chapter")
+        try:
+            start = int(raw_start)
+        except (TypeError, ValueError):
+            raise ValueError("start_chapter is required and must be an integer") from None
+        raw_end = raw.get("end_chapter")
+        if raw_end is None or str(raw_end).strip() == "":
+            end = None
+        else:
+            try:
+                end = int(raw_end)
+            except (TypeError, ValueError):
+                raise ValueError("end_chapter must be an integer") from None
+        raw_size = raw.get("patch_size")
+        if raw_size is None or str(raw_size).strip() == "":
+            size = None
+        else:
+            try:
+                size = int(raw_size)
+            except (TypeError, ValueError):
+                raise ValueError("patch_size must be an integer") from None
+
+        start, end, size = _resolve_auto_build_range(conn, book_id, start, end, size)
+        plan = _plan_auto_build_for(
+            conn, book_id, virtual_existing, lock_reasons, start, end, size
+        )
+        if blocked_end is None and plan.get("blocked_end_chapter") is not None:
+            blocked_end = plan["blocked_end_chapter"]
+            blocked_patch_index = plan.get("blocked_patch_index")
+
+        replaced_indices = {item["patch_index"] for item in plan["replaced"]}
+        if replaced_indices:
+            virtual_existing = [
+                patch for patch in virtual_existing
+                if patch.patch_index not in replaced_indices
+            ]
+            for patch_index in replaced_indices:
+                entries_by_index.pop(patch_index, None)
+        for entry in plan["patches"]:
+            entries_by_index[entry["patch_index"]] = entry
+            virtual_existing.append(
+                SimpleNamespace(
+                    id=next_synthetic_id,
+                    patch_index=entry["patch_index"],
+                    chapter_start=entry["chapter_start"],
+                    chapter_end=entry["chapter_end"],
+                    chapter_no_start=entry.get("chapter_no_start"),
+                    chapter_no_end=entry.get("chapter_no_end"),
+                    name=entry.get("name") or "",
+                    patch_size=entry.get("patch_size"),
+                    status="planned",
+                    audio_path=None,
+                )
+            )
+            next_synthetic_id -= 1
+
+        fully_locked = bool(
+            plan.get("blocked_end_chapter") is not None
+            and plan["effective_start"] > plan["effective_end"]
+        )
+        range_results.append(
+            {
+                "index": index,
+                "start_chapter": int(raw_start),
+                "end_chapter": raw_end,
+                "patch_size": size,
+                "effective_start": plan["effective_start"],
+                "effective_end": plan["effective_end"],
+                "planned_count": len(plan["patches"]),
+                "replaced_count": len(plan["replaced"]),
+                "kept_locked": len(plan["kept"]),
+                "fully_locked": fully_locked,
+                "blocked_end_chapter": plan.get("blocked_end_chapter"),
+                "blocked_patch_index": plan.get("blocked_patch_index"),
+            }
+        )
+
+    locked_prefix = None
+    if blocked_end is not None:
+        prefix_patches = [
+            patch for patch in real_existing if patch.chapter_start <= blocked_end
+        ]
+        patch_sizes = sorted(
+            {
+                patch.patch_size or book.patch_size
+                for patch in prefix_patches
+                if (patch.patch_size or book.patch_size)
+            }
+        )
+        locked_prefix = {
+            "start_chapter": min(
+                (patch.chapter_start for patch in prefix_patches), default=0
+            ),
+            "end_chapter": blocked_end,
+            "patch_count": len(prefix_patches),
+            "patch_sizes": patch_sizes,
+            "blocked_patch_index": blocked_patch_index,
+        }
+
+    return {
+        "ranges": range_results,
+        "locked_prefix": locked_prefix,
+        "patches": sorted(
+            entries_by_index.values(), key=lambda item: item["chapter_start"]
+        ),
+        "blocked_end_chapter": blocked_end,
+        "blocked_patch_index": blocked_patch_index,
+    }
+
+
+def preview_auto_build(
+    conn: sqlite3.Connection,
+    book_id: int,
+    start_chapter: int,
+    end_chapter: int | None = None,
+    patch_size: int | None = None,
+) -> list[dict]:
+    """Compute planned patches without writing to DB."""
+    return preview_auto_build_plan(
+        conn, book_id, start_chapter, end_chapter, patch_size
+    )["patches"]
 
 
 def backfill_chapter_metadata(conn: sqlite3.Connection, book_id: int) -> int:
@@ -1871,7 +2417,13 @@ def diff_chapters_against_epub(
         current = by_hash.get(digest)
         if current is not None and current.id not in used_ids:
             used_ids.add(current.id)
-            matched.append({"chapter_index": current.chapter_index, "title": current.title})
+            matched.append(
+                {
+                    "parsed_index": parsed_index,
+                    "chapter_index": current.chapter_index,
+                    "title": current.title,
+                }
+            )
             continue
 
         current = by_number.get(number) if number is not None else None
@@ -1908,6 +2460,7 @@ def diff_chapters_against_epub(
         "existing_count": len(existing),
         "parsed_count": len(parsed),
         "matched_count": len(matched),
+        "matched": matched,
         "changed": changed,
         "added": added,
         "removed": removed,
@@ -1922,52 +2475,236 @@ def append_new_chapters(
     *,
     update_changed: bool = False,
 ) -> dict:
-    """Apply a re-import: append chapters the book does not have yet.
+    """Apply a re-import, inserting added chapters at their parsed TOC position.
 
-    Existing chapters keep their chapter_index, so every patch range — and therefore every
-    audio file already produced — stays valid. Changed chapters are only rewritten when
-    update_changed is set, and then only for chapters no completed patch depends on.
+    Existing chapters keep their identity and content; when a new chapter is inserted
+    before/between existing ones their chapter_index shifts, existing patch ranges are
+    remapped to still cover the same chapters (+ any new chapter inserted between their
+    anchors), per-chapter chunk stores are renumbered, and snapshots are remapped.
+    Added chapters after the last patch stay uncovered so the trailing partial patch can
+    absorb them. Changed chapters are only rewritten with update_changed and never when a
+    completed patch depends on them.
     """
     plan = diff_chapters_against_epub(conn, book_id, parsed)
     now = _now()
-    next_index = plan["next_chapter_index"]
+    existing = list_chapters(conn, book_id)
 
-    updated = 0
-    if update_changed and plan["changed"]:
-        protected = _chapter_indices_with_done_audio(conn, book_id)
-        for entry in plan["changed"]:
-            if entry["chapter_index"] in protected:
-                continue
-            source = parsed[entry["parsed_index"]]
+    protected = _chapter_indices_with_done_audio(conn, book_id) if update_changed else set()
+    updated_sources: dict[int, ParsedChapter] = {}
+    updated_entries: list[dict] = []
+    skipped_indices: list[int] = []
+    for entry in plan["changed"]:
+        old_index = entry["chapter_index"]
+        if not update_changed or old_index in protected:
+            skipped_indices.append(old_index)
+            continue
+        updated_sources[old_index] = parsed[entry["parsed_index"]]
+        updated_entries.append(entry)
+
+    # Parsed order: existing anchors (matched/changed) + new markers.
+    ordered_slots: list[tuple[int, str, dict]] = []
+    for entry in plan["matched"]:
+        ordered_slots.append((entry["parsed_index"], "existing", entry))
+    for entry in plan["changed"]:
+        ordered_slots.append((entry["parsed_index"], "existing", entry))
+    for entry in plan["added"]:
+        ordered_slots.append((entry["parsed_index"], "new", entry))
+    ordered_slots.sort(key=lambda item: item[0])
+
+    before_anchor: dict[int, list[dict]] = {}
+    after_anchor: dict[int, list[dict]] = {}
+    leading_new: list[dict] = []
+    first_anchor: int | None = None
+    last_anchor: int | None = None
+    for _, kind, entry in ordered_slots:
+        if kind == "existing":
+            anchor = int(entry["chapter_index"])
+            if first_anchor is None:
+                first_anchor = anchor
+            last_anchor = anchor
+        else:
+            if last_anchor is not None:
+                after_anchor.setdefault(last_anchor, []).append(entry)
+            else:
+                leading_new.append(entry)
+
+    tail_new: list[dict] = []
+    if leading_new:
+        if first_anchor is not None:
+            before_anchor[first_anchor] = leading_new
+        else:
+            tail_new = leading_new
+
+    base_order = [chapter.chapter_index for chapter in existing]
+    final_items: list[tuple[str, object]] = []
+    for old_index in base_order:
+        for entry in before_anchor.get(old_index, []):
+            final_items.append(("new", entry))
+        final_items.append(("existing", old_index))
+        for entry in after_anchor.get(old_index, []):
+            final_items.append(("new", entry))
+    for entry in tail_new:
+        final_items.append(("new", entry))
+
+    old_to_new: dict[int, int] = {}
+    positioned_new: list[tuple[int, dict]] = []
+    for new_index, (kind, obj) in enumerate(final_items):
+        if kind == "existing":
+            old_to_new[int(obj)] = new_index
+        else:
+            positioned_new.append((new_index, obj))
+
+    inserted = len(positioned_new)
+    inserted_indices = [index for index, _ in positioned_new]
+    inserted_set = set(inserted_indices)
+    needs_reindex = any(old != new for old, new in old_to_new.items())
+
+    # Rewrite existing chapter rows under the new indices; temporary negative values
+    # avoid UNIQUE(book_id, chapter_index) collisions while moving rows.
+    if needs_reindex:
+        conn.execute(
+            "UPDATE chapter SET chapter_index = -chapter_index - 1 WHERE book_id = ?",
+            (book_id,),
+        )
+    for chapter in existing:
+        old_index = chapter.chapter_index
+        new_index = old_to_new.get(old_index, old_index)
+        source = updated_sources.get(old_index)
+        if source is not None:
             conn.execute(
-                """UPDATE chapter SET title = ?, text = ?, char_count = ?, chapter_no = ?, text_hash = ?
-                   WHERE book_id = ? AND chapter_index = ?""",
+                """UPDATE chapter SET chapter_index = ?, title = ?, text = ?, char_count = ?,
+                          chapter_no = ?, text_hash = ?
+                   WHERE id = ?""",
                 (
-                    source.title, source.text, source.char_count,
-                    entry["chapter_no"], text_hash(source.text),
-                    book_id, entry["chapter_index"],
+                    new_index, source.title, source.text, source.char_count,
+                    detect_chapter_number(source.title), text_hash(source.text), chapter.id,
                 ),
             )
-            # Chương đổi nội dung: bỏ kho chunk của riêng nó, chương khác giữ nguyên.
-            ChunkStore(get_chapter_chunk_dir(book_id, entry["chapter_index"])).clear()
-            updated += 1
+        elif needs_reindex:
+            conn.execute(
+                "UPDATE chapter SET chapter_index = ? WHERE id = ?",
+                (new_index, chapter.id),
+            )
 
-    inserted = 0
-    for entry in plan["added"]:
+    for new_index, entry in positioned_new:
         parsed_chapter = parsed[entry["parsed_index"]]
         conn.execute(
             """INSERT INTO chapter (book_id, chapter_index, title, text, char_count, chapter_no, text_hash)
                VALUES (?, ?, ?, ?, ?, ?, ?)""",
             (
-                book_id, next_index, parsed_chapter.title, parsed_chapter.text,
+                book_id, new_index, parsed_chapter.title, parsed_chapter.text,
                 parsed_chapter.char_count, detect_chapter_number(parsed_chapter.title),
                 text_hash(parsed_chapter.text),
             ),
         )
-        next_index += 1
-        inserted += 1
 
-    if inserted or updated:
+    # Remap patch ranges to follow their existing chapters. New chapters inserted
+    # between/inside patches are absorbed into the preceding patch (or the first one
+    # when inserted at the front); chapters appended after the last patch stay
+    # uncovered for the extend/merge step.
+    existing_patches = list_patches(conn, book_id)
+    lock_reasons = patch_lock_reasons(conn, book_id)
+    if (needs_reindex or inserted) and existing_patches:
+        work: list[list] = []
+        for patch in existing_patches:
+            mapped = [
+                old_to_new[index]
+                for index in range(patch.chapter_start, patch.chapter_end + 1)
+                if index in old_to_new
+            ]
+            if not mapped:
+                continue
+            work.append([patch, min(mapped), max(mapped), set(mapped)])
+        work.sort(key=lambda item: item[1])
+        if inserted:
+            for new_index in sorted(inserted_indices):
+                if any(item[1] <= new_index <= item[2] for item in work):
+                    continue
+                preceding = None
+                following = None
+                for item in work:
+                    if item[2] < new_index:
+                        preceding = item
+                    elif item[1] > new_index and following is None:
+                        following = item
+                if following is None:
+                    # Appended after the last patch -> leave uncovered.
+                    continue
+                if preceding is not None:
+                    preceding[2] = max(preceding[2], new_index)
+                else:
+                    following[1] = min(following[1], new_index)
+        for patch, new_start, new_end, mapped in work:
+            gained_new = any(
+                new_index in inserted_set for new_index in range(new_start, new_end + 1)
+                if new_index not in mapped
+            )
+            range_changed = new_start != patch.chapter_start or new_end != patch.chapter_end
+            if not range_changed and not gained_new:
+                continue
+            no_start, no_end = chapter_no_range(conn, book_id, new_start, new_end)
+            conn.execute(
+                """UPDATE patch SET chapter_start = ?, chapter_end = ?,
+                          chapter_no_start = ?, chapter_no_end = ?, updated_at = ?
+                   WHERE id = ?""",
+                (new_start, new_end, no_start, no_end, now, patch.id),
+            )
+            if gained_new and (patch.status == "done" or patch.audio_path or patch.id in lock_reasons):
+                reason = (
+                    "Có chương mới được chèn vào patch — cần tạo lại audio/video cho patch này"
+                )
+                conn.execute(
+                    "UPDATE patch SET source_stale_at = ?, source_stale_reason = ? WHERE id = ?",
+                    (now, reason, patch.id),
+                )
+
+    # Keep snapshots keyed by the new chapter_index so content-changed detection stays valid.
+    if needs_reindex:
+        for patch in list_patches(conn, book_id):
+            if not patch.source_snapshot_json:
+                continue
+            try:
+                snapshot = json.loads(patch.source_snapshot_json)
+            except (TypeError, json.JSONDecodeError):
+                continue
+            if not isinstance(snapshot, dict):
+                continue
+            remapped: dict[str, object] = {}
+            for key, value in snapshot.items():
+                try:
+                    old_index = int(key)
+                except (TypeError, ValueError):
+                    continue
+                remapped[str(old_to_new.get(old_index, old_index))] = value
+            new_snapshot = json.dumps(remapped, ensure_ascii=False)
+            if new_snapshot != patch.source_snapshot_json:
+                conn.execute(
+                    "UPDATE patch SET source_snapshot_json = ? WHERE id = ?",
+                    (new_snapshot, patch.id),
+                )
+
+    # Move per-chapter chunk stores with their chapters; clear only changed content.
+    if needs_reindex:
+        remap_chapter_stores(book_id, old_to_new)
+    for old_index in updated_sources:
+        new_index = old_to_new.get(old_index, old_index)
+        ChunkStore(get_chapter_chunk_dir(book_id, new_index)).clear()
+
+    changed_hashes = {
+        old_to_new.get(old_index, old_index): text_hash(source.text)
+        for old_index, source in updated_sources.items()
+    }
+    if changed_hashes:
+        _mark_patch_content_changed(conn, book_id, changed_hashes)
+
+    updated = len(updated_sources)
+    updated_indices = [
+        old_to_new.get(entry["chapter_index"], entry["chapter_index"])
+        for entry in updated_entries
+    ]
+    skipped_indices = [old_to_new.get(index, index) for index in skipped_indices]
+
+    if inserted or updated or needs_reindex:
         conn.execute("UPDATE book SET updated_at = ? WHERE id = ?", (now, book_id))
         conn.commit()
 
@@ -1975,8 +2712,11 @@ def append_new_chapters(
         "inserted": inserted,
         "updated": updated,
         "skipped_changed": len(plan["changed"]) - updated,
+        "updated_chapter_indices": updated_indices,
+        "skipped_changed_indices": skipped_indices,
+        "inserted_chapter_indices": inserted_indices,
         "removed_count": len(plan["removed"]),
-        "first_new_chapter_index": plan["next_chapter_index"] if inserted else None,
+        "first_new_chapter_index": min(inserted_indices) if inserted_indices else None,
     }
 
 
@@ -2005,10 +2745,17 @@ def uncovered_chapter_indices(conn: sqlite3.Connection, book_id: int) -> list[in
     return [row["chapter_index"] for row in rows if row["chapter_index"] not in covered]
 
 
-def preview_extend_patches(
+def _plan_extend_patches(
     conn: sqlite3.Connection, book_id: int, patch_size: int | None = None
-) -> list[dict]:
-    """Plan the patches that would be appended for chapters no patch covers yet."""
+) -> dict:
+    """Plan patches for uncovered chapters, merging the trailing partial patch.
+
+    When the last patch before the new chapters is unlocked and still has room,
+    it is included in the regroup pool so new chapters fill it up instead of
+    leaving a stub patch behind. The trailing patch's own width is treated as the
+    desired size (so a custom 50-chapter tail keeps grouping new chapters by 50).
+    Locked patches (already have video) are never merged or removed.
+    """
     book = get_book(conn, book_id)
     if book is None:
         raise ValueError(f"book {book_id} not found")
@@ -2019,69 +2766,132 @@ def preview_extend_patches(
 
     pending = uncovered_chapter_indices(conn, book_id)
     if not pending:
-        return []
+        return {"patches": [], "replaced": []}
 
-    next_patch_index = (
-        conn.execute(
-            "SELECT COALESCE(MAX(patch_index), -1) AS m FROM patch WHERE book_id = ?", (book_id,)
-        ).fetchone()["m"]
-        + 1
+    existing = list_patches(conn, book_id)
+    lock_reasons = patch_lock_reasons(conn, book_id)
+    first_pending = pending[0]
+    tail = None
+    for patch in existing:
+        if patch.chapter_end < first_pending:
+            if tail is None or patch.chapter_end > tail.chapter_end:
+                tail = patch
+
+    def _included_count(patch: Patch) -> int:
+        return conn.execute(
+            """SELECT COUNT(*) AS c FROM chapter
+                WHERE book_id = ? AND is_excluded = 0 AND chapter_index BETWEEN ? AND ?""",
+            (book_id, patch.chapter_start, patch.chapter_end),
+        ).fetchone()["c"]
+
+    tail_size = _included_count(tail) if tail is not None else 0
+    # The trailing patch carries its own desired width (custom 10/50/...), so new
+    # chapters fill it up to that width instead of falling back to the book default.
+    tail_desired = (
+        (tail.patch_size or patch_size) if tail is not None else patch_size
+    )
+    target_size = max(tail_desired, tail_size) if tail is not None else patch_size
+    include_tail = (
+        tail is not None
+        and tail.id not in lock_reasons
+        and 0 < tail_size < target_size
     )
 
+    replaced: list[Patch] = []
+    if include_tail and tail is not None:
+        replaced.append(tail)
+        pool_rows = conn.execute(
+            """SELECT chapter_index FROM chapter
+                WHERE book_id = ? AND is_excluded = 0
+                  AND chapter_index BETWEEN ? AND ?
+                ORDER BY chapter_index""",
+            (book_id, tail.chapter_start, max(tail.chapter_end, pending[-1])),
+        ).fetchall()
+        pool = sorted({row["chapter_index"] for row in pool_rows} | set(pending))
+    else:
+        pool = list(pending)
+
+    free_indices = sorted(patch.patch_index for patch in replaced)
+    next_patch_index = max((patch.patch_index for patch in existing), default=-1) + 1
     planned: list[dict] = []
-    for offset in range(0, len(pending), patch_size):
-        group = pending[offset : offset + patch_size]
+    for offset in range(0, len(pool), target_size):
+        group = pool[offset : offset + target_size]
         start, end = group[0], group[-1]
-        row = conn.execute(
-            "SELECT title FROM chapter WHERE book_id = ? AND chapter_index = ?", (book_id, start)
-        ).fetchone()
-        total_chars = conn.execute(
-            """SELECT COALESCE(SUM(char_count), 0) AS c FROM chapter
-               WHERE book_id = ? AND chapter_index BETWEEN ? AND ?""",
-            (book_id, start, end),
-        ).fetchone()["c"]
-        no_start, no_end = chapter_no_range(conn, book_id, start, end)
-        planned.append(
-            {
-                "patch_index": next_patch_index + len(planned),
-                "chapter_start": start,
-                "chapter_end": end,
-                "chapter_no_start": no_start,
-                "chapter_no_end": no_end,
-                "name": row["title"] if row else "",
-                "chunk_count": max(1, math.ceil(total_chars / _TTS_MAX_CHARS)),
-            }
-        )
-    return planned
+        if free_indices:
+            patch_index = free_indices.pop(0)
+        else:
+            patch_index = next_patch_index
+            next_patch_index += 1
+        entry = _planned_patch_entry(conn, book_id, start, end, patch_index, target_size)
+        entry["replaces"] = [patch.patch_index for patch in replaced if not (patch.chapter_end < start or patch.chapter_start > end)]
+        planned.append(entry)
+
+    return {"patches": planned, "replaced": replaced}
+
+
+def preview_extend_patches(
+    conn: sqlite3.Connection, book_id: int, patch_size: int | None = None
+) -> list[dict]:
+    """Plan the patches that would be appended for chapters no patch covers yet."""
+    return _plan_extend_patches(conn, book_id, patch_size)["patches"]
+
+
+def _cleanup_replaced_patch(conn: sqlite3.Connection, patch: Patch) -> None:
+    """Remove files owned by a patch that is about to be regrouped/deleted."""
+    if patch.audio_path:
+        backup_patch_audio_files(patch.book_id, patch.patch_index, patch.audio_path)
+        delete_patch_audio_files(patch.audio_path)
+    default_audio = get_patch_audio_path(patch.book_id, patch.patch_index)
+    if default_audio.exists():
+        backup_patch_audio_files(patch.book_id, patch.patch_index, str(default_audio))
+        delete_patch_audio_files(str(default_audio))
+    if patch.image_path:
+        Path(patch.image_path).unlink(missing_ok=True)
+    for video_path in (
+        get_patch_video_path(patch.book_id, patch.patch_index),
+        _legacy_patch_video_path(patch.book_id, patch.id),
+    ):
+        video_path.unlink(missing_ok=True)
+    _delete_chunk_dir(patch.book_id, patch.patch_index, patch.id)
+
+
+def _insert_planned_patches(
+    conn: sqlite3.Connection, book_id: int, planned: list[dict], now: str
+) -> None:
+    conn.executemany(
+        """INSERT INTO patch (book_id, patch_index, chapter_start, chapter_end,
+                              chapter_no_start, chapter_no_end, name, patch_size,
+                              chunk_count, status, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)""",
+        [
+            (
+                book_id, entry["patch_index"], entry["chapter_start"], entry["chapter_end"],
+                entry["chapter_no_start"], entry["chapter_no_end"],
+                entry["name"], entry.get("patch_size"), entry["chunk_count"], now, now,
+            )
+            for entry in planned
+        ],
+    )
 
 
 def extend_patches(
     conn: sqlite3.Connection, book_id: int, patch_size: int | None = None
 ) -> list[Patch]:
-    """Append patches for uncovered chapters. Existing patches and their audio are untouched.
+    """Regroup uncovered chapters (merging into a trailing partial unlocked patch).
 
-    This is the incremental counterpart of auto_build_patches, which deletes everything
-    and starts over.
+    Locked patches and their outputs are never touched; other existing patches keep
+    their ranges and audio. This is the incremental counterpart of auto_build_patches.
     """
-    planned = preview_extend_patches(conn, book_id, patch_size)
+    plan = _plan_extend_patches(conn, book_id, patch_size)
+    planned = plan["patches"]
     if not planned:
         return []
 
     now = _now()
-    conn.executemany(
-        """INSERT INTO patch (book_id, patch_index, chapter_start, chapter_end,
-                              chapter_no_start, chapter_no_end, name,
-                              chunk_count, status, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)""",
-        [
-            (
-                book_id, entry["patch_index"], entry["chapter_start"], entry["chapter_end"],
-                entry["chapter_no_start"], entry["chapter_no_end"],
-                entry["name"], entry["chunk_count"], now, now,
-            )
-            for entry in planned
-        ],
-    )
+    for patch in plan["replaced"]:
+        _cleanup_replaced_patch(conn, patch)
+        conn.execute("DELETE FROM patch WHERE id = ?", (patch.id,))
+    _insert_planned_patches(conn, book_id, planned, now)
     conn.execute(
         "UPDATE book SET final_audio_path = NULL, final_video_path = NULL, status = 'ready', updated_at = ? WHERE id = ?",
         (now, book_id),
@@ -2099,57 +2909,33 @@ def auto_build_patches(
     patch_size: int | None = None,
     force_rebuild: bool = False,
 ) -> list[Patch]:
-    """Generate a patch list from start_chapter to end_chapter (or max chapter)
-    in chunks of patch_size (or book.patch_size), skipping excluded chapters.
+    """Safely build/regroup patches in a chapter range.
 
-    When *force_rebuild* is True, existing patches for the affected ranges are
-    deleted and recreated (via ``rebuild_patches`` with ``reset_done=True``).
+    Existing unlocked patches overlapping the range are replaced and backed up;
+    patches that already have a video (or are processing) are locked and kept
+    untouched. This makes range-specific patch sizes safe (e.g. chapters 1–200 at
+    10 chapters/patch and 201+ at 50 chapters/patch).
     """
+    plan = preview_auto_build_plan(conn, book_id, start_chapter, end_chapter, patch_size)
+    existing = list_patches(conn, book_id)
+    replaced_ids = set(plan.get("replaced_ids", []))
+    if not plan["patches"] and not replaced_ids:
+        return existing
 
-    book = get_book(conn, book_id)
-    if book is None:
-        raise ValueError(f"book {book_id} not found")
+    for patch in existing:
+        if patch.id not in replaced_ids:
+            continue
+        _cleanup_replaced_patch(conn, patch)
+        conn.execute("DELETE FROM patch WHERE id = ?", (patch.id,))
 
-    if patch_size is None:
-        patch_size = book.patch_size
-    if patch_size < 1:
-        raise ValueError("patch_size must be >= 1")
-
-    max_idx_row = conn.execute(
-        "SELECT MAX(chapter_index) AS m FROM chapter WHERE book_id = ?",
-        (book_id,),
-    ).fetchone()
-    max_index = max_idx_row["m"] if max_idx_row["m"] is not None else -1
-
-    if start_chapter < 0:
-        raise ValueError("start_chapter must be >= 0")
-    if start_chapter > max_index:
-        raise ValueError(f"start_chapter {start_chapter} out of bounds (max chapter is {max_index})")
-
-    if end_chapter is None:
-        end_chapter = max_index
-    if end_chapter < start_chapter:
-        raise ValueError(f"end_chapter must be >= start_chapter ({start_chapter})")
-    if end_chapter > max_index:
-        end_chapter = max_index
-
-    rows = conn.execute(
-        """SELECT chapter_index FROM chapter
-           WHERE book_id = ? AND is_excluded = 0
-             AND chapter_index >= ? AND chapter_index <= ?
-           ORDER BY chapter_index""",
-        (book_id, start_chapter, end_chapter),
-    ).fetchall()
-    included = [r["chapter_index"] for r in rows]
-    if not included:
-        raise ValueError(f"no included chapters in range [{start_chapter}, {end_chapter}]")
-
-    ranges: list[tuple[int, int]] = []
-    for i in range(0, len(included), patch_size):
-        chunk = included[i : i + patch_size]
-        ranges.append((chunk[0], chunk[-1]))
-
-    return rebuild_patches(conn, book_id, ranges, reset_done=True, skip_excluded_check=True)
+    now = _now()
+    _insert_planned_patches(conn, book_id, plan["patches"], now)
+    conn.execute(
+        "UPDATE book SET final_audio_path = NULL, final_video_path = NULL, status = 'ready', updated_at = ? WHERE id = ?",
+        (now, book_id),
+    )
+    conn.commit()
+    return list_patches(conn, book_id)
 
 
 # ---------------------------------------------------------------------------

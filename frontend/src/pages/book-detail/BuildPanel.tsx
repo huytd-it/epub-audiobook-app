@@ -6,19 +6,51 @@ import {
   Eye,
   FolderOpen,
   ListPlus,
+  Lock,
   Play,
+  Plus,
   RefreshCw,
   RotateCcw,
+  Trash2,
   Upload,
   XCircle,
 } from "lucide-react";
-import { api, post, postForm, InboxProcessResult, InboxStatus } from "@/api";
+import { api, post, postForm, postJson, InboxProcessResult, InboxStatus } from "@/api";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader } from "@/components/ui/card";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { cn } from "@/lib/utils";
 import { ExtendPlan, PlannedPatch, PlannedRangeCheck, ReimportPlan, errorText, PUBLISH_STATUS_LABEL } from "./types";
-import { CheckField, Field, SectionHead, Tile, fieldClass } from "./parts";
+import { CheckField, SectionHead, fieldClass } from "./parts";
+
+type BuildRangeDraft = { id: number; start: string; end: string; patchSize: string };
+
+type BuildRangePreview = {
+  index: number;
+  start_chapter: number;
+  end_chapter: string | number | null;
+  patch_size: number;
+  effective_start: number;
+  effective_end: number;
+  planned_count: number;
+  replaced_count: number;
+  kept_locked: number;
+  fully_locked: boolean;
+};
+
+type BuildBatchPreview = {
+  ranges: BuildRangePreview[];
+  locked_prefix: {
+    start_chapter: number;
+    end_chapter: number;
+    patch_count: number;
+    patch_sizes: number[];
+    blocked_patch_index: number | null;
+  } | null;
+  patches: PlannedPatch[];
+  blocked_end_chapter: number | null;
+  blocked_patch_index: number | null;
+};
 
 /** Báo cáo từng patch sau khi xử lý inbox / upload kết quả: nhận audio, hoặc
  * bị từ chối kèm lý do, và trạng thái đưa vào dây chuyền YouTube. */
@@ -138,6 +170,7 @@ export function InboxReportList({ report }: { report?: InboxProcessResult }) {
 export function BuildPanel({
   bookId,
   chapterMax,
+  defaultPatchSize,
   failedCount,
   onMessage,
   onRefresh,
@@ -145,17 +178,17 @@ export function BuildPanel({
 }: {
   bookId: string;
   chapterMax: number;
+  defaultPatchSize?: number;
   failedCount: number;
   onMessage: (message: string) => void;
   onRefresh: () => Promise<void> | void;
   onBusyChange: (busy: boolean) => void;
 }) {
-  const [startChapter, setStartChapter] = useState("0");
-  const [endChapter, setEndChapter] = useState("");
-  const [patchSize, setPatchSize] = useState("");
-  const [forceRebuild, setForceRebuild] = useState(false);
-  const [planned, setPlanned] = useState<PlannedPatch[]>([]);
-  const [rangeCheck, setRangeCheck] = useState<PlannedRangeCheck>();
+  const [ranges, setRanges] = useState<BuildRangeDraft[]>([
+    { id: 1, start: "0", end: "", patchSize: "" },
+  ]);
+  const [batchPreview, setBatchPreview] = useState<BuildBatchPreview>();
+  const [rangeChecks, setRangeChecks] = useState<PlannedRangeCheck[]>([]);
   const [building, setBuilding] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [inbox, setInbox] = useState<InboxStatus>();
@@ -303,49 +336,107 @@ export function BuildPanel({
         if (!updateFile) throw new Error("Chưa chọn file EPUB mới.");
         form.set("epub_file", updateFile);
       }
-      const result = await postForm<{ inserted: number; updated: number; skipped_changed: number }>(
-        `/books/${bookId}/reimport`,
-        form
-      );
-      const summary =
-        `Đã nạp: thêm ${result.inserted} chương, cập nhật ${result.updated} chương` +
-        `${result.skipped_changed ? `, bỏ qua ${result.skipped_changed} chương đã có audio` : ""}.` +
-        `${extendPlan?.uncovered_chapters ? "" : " Mở phần Patch bổ sung bên dưới để thêm patch."}`;
+      const result = await postForm<{
+        inserted: number;
+        updated: number;
+        skipped_changed: number;
+        updated_chapter_indices?: number[];
+        skipped_changed_indices?: number[];
+        existing_patches?: boolean;
+        patches_created?: number;
+        patches_replaced?: number;
+      }>(`/books/${bookId}/reimport`, form);
+      const parts = [`thêm ${result.inserted} chương`, `cập nhật ${result.updated} chương`];
+      if (result.skipped_changed) {
+        parts.push(`bỏ qua ${result.skipped_changed} chương đổi nội dung nhưng đã có audio hoàn thành`);
+      }
+      let summary = `Đã nạp: ${parts.join(", ")}.`;
+      if (result.updated_chapter_indices?.length) {
+        summary += ` Chương đổi nội dung đã ghi: ${result.updated_chapter_indices.map((index) => `#${index + 1}`).join(", ")}.`;
+      }
+      if (result.skipped_changed_indices?.length) {
+        summary += ` Chương đổi nội dung được giữ nguyên: ${result.skipped_changed_indices.map((index) => `#${index + 1}`).join(", ")}.`;
+      }
+      if (result.patches_created) {
+        summary += ` Tự động gộp/tạo ${result.patches_created} patch`;
+        summary += result.patches_replaced ? ` (gộp lại ${result.patches_replaced} patch cuối chưa đủ chương).` : ".";
+      } else if (result.inserted && result.existing_patches) {
+        summary += " Chương mới đã được chèn đúng thứ tự mục lục và cập nhật vào patch tương ứng.";
+      } else if (result.inserted) {
+        summary += " Chưa có patch nào — hãy xây dựng patch bên trên.";
+      }
       setLastImport(summary);
       return summary;
     });
 
   const extendPatches = () =>
     runIncremental(async () => {
-      const result = await post(`/books/${bookId}/patches/extend`);
-      const created = (result as { created: number }).created;
-      return created ? `Đã tạo thêm ${created} patch cho các chương mới.` : "Không có chương nào cần tạo patch.";
+      const result = await post(`/books/${bookId}/patches/extend`) as { created: number; replaced?: number };
+      const created = result.created;
+      if (!created) return "Không có chương nào cần tạo patch.";
+      const regrouped = result.replaced
+        ? ` Đã gộp lại ${result.replaced} patch cuối chưa có video theo số chương/patch.`
+        : "";
+      return `Đã tạo/cập nhật ${created} patch cho các chương mới.${regrouped}`;
     });
 
-  const params = () => {
-    const query = new URLSearchParams({ start_chapter: startChapter });
-    if (endChapter) query.set("end_chapter", endChapter);
-    if (patchSize) query.set("patch_size", patchSize);
-    return query;
+  const updateRange = (
+    id: number,
+    patch: Partial<Pick<BuildRangeDraft, "start" | "end" | "patchSize">>
+  ) => setRanges((current) => current.map((range) => (range.id === id ? { ...range, ...patch } : range)));
+
+  const addRange = () =>
+    setRanges((current) => {
+      const last = current[current.length - 1];
+      const nextStart = last?.end?.trim() ? String(Number(last.end) + 1) : "";
+      return [...current, { id: (last?.id ?? 0) + 1, start: nextStart, end: "", patchSize: "" }];
+    });
+
+  const removeRange = (id: number) =>
+    setRanges((current) => (current.length > 1 ? current.filter((range) => range.id !== id) : current));
+
+  const rangesPayload = () =>
+    ranges.map((range) => ({
+      start_chapter: range.start.trim(),
+      end_chapter: range.end.trim(),
+      patch_size: range.patchSize.trim(),
+    }));
+
+  const rangeQuery = (range: BuildRangeDraft) => {
+    const query = new URLSearchParams({ start_chapter: range.start });
+    if (range.end.trim()) query.set("end_chapter", range.end.trim());
+    if (range.patchSize.trim()) query.set("patch_size", range.patchSize.trim());
+    return query.toString();
   };
 
   const preview = async () => {
     try {
-      // Xem trước và soát khoảng chương cùng lúc: cảnh báo phải hiện ngay lúc thêm mới,
-      // chứ không phải đợi patch được tạo rồi mới biết là lệch.
-      const [result, check] = await Promise.all([
-        api<{ patches: PlannedPatch[] }>(`/books/${bookId}/patches/auto-build/preview?${params()}`),
-        api<PlannedRangeCheck>(`/books/${bookId}/patches/auto-build/range-check?${params()}`).catch(
-          () => undefined
+      // Xem trước toàn bộ range theo đúng thứ tự áp dụng, kèm soát khoảng chương.
+      const [result, checks] = await Promise.all([
+        postJson<BuildBatchPreview>(`/books/${bookId}/patches/auto-build/batch-preview`, {
+          ranges: rangesPayload(),
+        }),
+        Promise.all(
+          ranges.map((range) =>
+            api<PlannedRangeCheck>(`/books/${bookId}/patches/auto-build/range-check?${rangeQuery(range)}`).catch(
+              () => undefined
+            )
+          )
         ),
       ]);
-      setPlanned(result.patches);
-      setRangeCheck(check);
-      if (!result.patches.length) onMessage("Không có chương nào khớp khoảng đã chọn.");
+      setBatchPreview(result);
+      setRangeChecks(checks.filter((check): check is PlannedRangeCheck => Boolean(check)));
+      if (!result.patches.length && !result.ranges.some((range) => range.planned_count > 0)) {
+        onMessage(
+          result.locked_prefix
+            ? "Các range này nằm trong vùng khóa (có video) — được giữ nguyên, không có gì để dựng lại."
+            : "Không có chương nào khớp các range đã chọn."
+        );
+      }
     } catch (error) {
       onMessage(errorText(error));
-      setPlanned([]);
-      setRangeCheck(undefined);
+      setBatchPreview(undefined);
+      setRangeChecks([]);
     }
   };
 
@@ -353,14 +444,27 @@ export function BuildPanel({
     setBuilding(true);
     onBusyChange(true);
     try {
-      const form = new FormData();
-      form.set("start_chapter", startChapter);
-      if (endChapter) form.set("end_chapter", endChapter);
-      if (patchSize) form.set("patch_size", patchSize);
-      if (forceRebuild) form.set("force", "true");
-      await post(`/books/${bookId}/patches/auto-build`, form);
-      setPlanned([]);
-      onMessage("Đã tạo patch.");
+      const result = await postJson<{
+        results: { created: number; replaced: number; kept_locked: number; blocked_patch_index?: number | null }[];
+        created: number;
+        replaced: number;
+        kept_locked: number;
+      }>(`/books/${bookId}/patches/auto-build-batch`, {
+        ranges: rangesPayload(),
+      });
+      setBatchPreview(undefined);
+      setRangeChecks([]);
+      const blockedPatchIndex = result.results.find((item) => item.blocked_patch_index != null)?.blocked_patch_index;
+      const notes = [
+        result.created ? `tạo ${result.created} patch` : "",
+        result.replaced ? `thay thế ${result.replaced} patch cũ chưa khóa` : "",
+        result.kept_locked
+          ? blockedPatchIndex != null
+            ? `giữ nguyên ${result.kept_locked} patch trong vùng khóa tới patch #${blockedPatchIndex + 1} có video`
+            : `giữ nguyên ${result.kept_locked} patch đã khóa (có video)`
+          : "",
+      ].filter(Boolean);
+      onMessage(notes.length ? `Đã xây dựng lại: ${notes.join(", ")}.` : "Không có patch nào thay đổi.");
       await onRefresh();
     } catch (error) {
       onMessage(errorText(error));
@@ -407,93 +511,149 @@ export function BuildPanel({
     }
   };
 
+  const previewIssues = Array.from(
+    new Map(
+      rangeChecks
+        .flatMap((check) => check.issues)
+        .map((issue) => [`${issue.code}:${issue.message}`, issue])
+    ).values()
+  );
+  const previewHasError = rangeChecks.some((check) => check.has_error);
+
+  const headerClass = "border-b border-border bg-muted/20 px-4 py-3";
+  const rangeGrid = "grid grid-cols-[1.75rem_repeat(3,minmax(0,1fr))_2rem] items-center gap-2";
+  const autoSize = `Tự động (${defaultPatchSize ?? 10})`;
+  const needsFile = updateSource === "upload" && !updateFile;
+
   return (
-    <div className="space-y-5">
+    <div className="space-y-4">
       <Card>
-        <CardHeader className="border-b border-border bg-muted/20">
+        <CardHeader className={headerClass}>
           <SectionHead
             icon={RefreshCw}
             title="Xây dựng patch"
-            detail="Chia nội dung theo chương rồi đưa vào hàng đợi tổng hợp."
             action={
-              <Button asChild variant="link" className="text-xs">
+              <Button asChild variant="link" size="sm" className="h-auto p-0 text-xs">
                 <Link to="/queue">Hàng đợi →</Link>
               </Button>
             }
           />
         </CardHeader>
 
-        <CardContent className="space-y-5 pt-5">
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
-            <Field label="Chương bắt đầu" hint={`0–${chapterMax}`}>
-              <input
-                className={fieldClass}
-                type="number"
-                min="0"
-                max={chapterMax}
-                value={startChapter}
-                onChange={(event) => setStartChapter(event.target.value)}
-              />
-            </Field>
-            <Field label="Chương kết thúc" hint={`Mặc định ${chapterMax}`}>
-              <input
-                className={fieldClass}
-                type="number"
-                min="0"
-                max={chapterMax}
-                placeholder={String(chapterMax)}
-                value={endChapter}
-                onChange={(event) => setEndChapter(event.target.value)}
-              />
-            </Field>
-            <Field label="Chương / patch" hint="Tự động">
-              <input
-                className={fieldClass}
-                type="number"
-                min="1"
-                placeholder="Tự động"
-                value={patchSize}
-                onChange={(event) => setPatchSize(event.target.value)}
-              />
-            </Field>
+        <CardContent className="space-y-3 p-4">
+          <div className="space-y-1.5">
+            <div className={cn(rangeGrid, "text-[11px] font-medium text-muted-foreground")}>
+              <span />
+              <span>Từ chương (0–{chapterMax})</span>
+              <span>Tới chương</span>
+              <span>Chương / patch</span>
+              <span />
+            </div>
+            {ranges.map((range, index) => (
+              <div key={range.id} className={rangeGrid}>
+                <span className="text-center font-mono text-[11px] text-muted-foreground">#{index + 1}</span>
+                <input
+                  className={fieldClass}
+                  type="number"
+                  min="0"
+                  max={chapterMax}
+                  placeholder="0"
+                  aria-label={`Từ chương · range ${index + 1}`}
+                  value={range.start}
+                  onChange={(event) => updateRange(range.id, { start: event.target.value })}
+                />
+                <input
+                  className={fieldClass}
+                  type="number"
+                  min="0"
+                  max={chapterMax}
+                  placeholder={String(chapterMax)}
+                  aria-label={`Tới chương · range ${index + 1}`}
+                  value={range.end}
+                  onChange={(event) => updateRange(range.id, { end: event.target.value })}
+                />
+                <input
+                  className={fieldClass}
+                  type="number"
+                  min="1"
+                  placeholder={autoSize}
+                  aria-label={`Chương / patch · range ${index + 1}`}
+                  value={range.patchSize}
+                  onChange={(event) => updateRange(range.id, { patchSize: event.target.value })}
+                />
+                {ranges.length > 1 ? (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon"
+                    className="h-8 w-8 text-muted-foreground hover:text-destructive"
+                    title="Xóa range"
+                    aria-label={`Xóa range ${index + 1}`}
+                    onClick={() => removeRange(range.id)}
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </Button>
+                ) : (
+                  <span />
+                )}
+              </div>
+            ))}
           </div>
 
-          <div className="flex flex-wrap gap-2">
-            <Button variant="outline" onClick={preview}>
-              <Eye className="h-4 w-4" /> Xem trước
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              onClick={addRange}
+              title="Mỗi range có số chương/patch riêng, áp dụng lần lượt từ trên xuống"
+            >
+              <Plus className="h-3.5 w-3.5" /> Thêm range
             </Button>
-            <Button onClick={build} disabled={building}>
-              {building ? "Đang xây dựng..." : "Build patch"}
-            </Button>
-            <CheckField
-              label="Force rebuild"
-              checked={forceRebuild}
-              onChange={setForceRebuild}
-            />
-            {failedCount > 0 && (
-              <Button variant="outline" onClick={retryFailed}>
-                <RotateCcw className="h-4 w-4" /> Retry lỗi ({failedCount})
+            <span className="inline-flex items-center gap-1 text-[11px] text-muted-foreground">
+              <Lock className="h-3 w-3" /> Patch đã có video được giữ nguyên
+            </span>
+            <div className="ml-auto flex flex-wrap items-center gap-2">
+              {failedCount > 0 && (
+                <Button variant="outline" size="sm" onClick={retryFailed}>
+                  <RotateCcw className="h-3.5 w-3.5" /> Retry lỗi ({failedCount})
+                </Button>
+              )}
+              <Button variant="outline" size="sm" onClick={preview}>
+                <Eye className="h-3.5 w-3.5" /> Xem trước
               </Button>
-            )}
+              <Button size="sm" onClick={build} disabled={building}>
+                {building ? "Đang xây dựng..." : "Build patch"}
+              </Button>
+            </div>
           </div>
 
-          {planned.length > 0 && (
+          {batchPreview && (
             <div className="overflow-hidden rounded-md border border-border">
-              <div className="flex items-center justify-between border-b border-border bg-muted/40 px-3 py-2">
-                <span className="text-xs font-medium">Xem trước: {planned.length} patch</span>
-                <button className="text-xs text-muted-foreground hover:text-foreground" onClick={() => setPlanned([])}>
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-muted/40 px-3 py-1.5">
+                <span className="text-xs font-medium">
+                  Kế hoạch: {batchPreview.patches.length} patch mới
+                  {batchPreview.locked_prefix ? ` · giữ ${batchPreview.locked_prefix.patch_count} patch khóa` : ""}
+                </span>
+                <button
+                  className="text-xs text-muted-foreground hover:text-foreground"
+                  onClick={() => {
+                    setBatchPreview(undefined);
+                    setRangeChecks([]);
+                  }}
+                >
                   Ẩn
                 </button>
               </div>
 
-              {rangeCheck && rangeCheck.issues.length > 0 && (
+              {previewIssues.length > 0 && (
                 <div
                   className={cn(
                     "space-y-1 border-b border-border px-3 py-2 text-xs",
-                    rangeCheck.has_error ? "bg-red-50 text-red-800" : "bg-amber-50 text-amber-900"
+                    previewHasError ? "bg-red-50 text-red-800" : "bg-amber-50 text-amber-900"
                   )}
                 >
-                  {rangeCheck.issues.map((issue, index) => (
+                  {previewIssues.map((issue, index) => (
                     <div key={`${issue.code}-${index}`} className="flex items-start gap-1.5">
                       <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0" />
                       <span>{issue.message}</span>
@@ -502,301 +662,449 @@ export function BuildPanel({
                 </div>
               )}
 
-              <div className="max-h-64 overflow-auto">
+              <div className="max-h-72 overflow-auto">
                 <Table>
                   <TableHeader className="sticky top-0 bg-card">
                     <TableRow>
-                      <TableHead>#</TableHead>
-                      <TableHead>Chương</TableHead>
-                      <TableHead>Số chương</TableHead>
-                      <TableHead>Tên</TableHead>
-                      <TableHead className="text-right">Chunk</TableHead>
+                      <TableHead>Từ</TableHead>
+                      <TableHead>Tới</TableHead>
+                      <TableHead>Chương / patch</TableHead>
+                      <TableHead>Kết quả</TableHead>
                     </TableRow>
                   </TableHeader>
                   <TableBody>
-                    {planned.map((item) => (
-                      <TableRow key={item.patch_index}>
-                        <TableCell className="py-2 font-mono text-xs">#{item.patch_index + 1}</TableCell>
-                        <TableCell className="py-2 text-xs">
-                          {item.chapter_start + 1}–{item.chapter_end + 1}
+                    {batchPreview.locked_prefix && (
+                      <TableRow className="bg-slate-50">
+                        <TableCell className="py-1.5 font-mono text-xs">
+                          {batchPreview.locked_prefix.start_chapter + 1}
                         </TableCell>
-                        <TableCell
-                          className={cn(
-                            "py-2 font-mono text-xs",
-                            item.chapter_no_start == null ? "text-amber-700" : "text-muted-foreground"
-                          )}
-                        >
-                          {item.chapter_no_start == null
-                            ? "—"
-                            : `${item.chapter_no_start}–${item.chapter_no_end}`}
+                        <TableCell className="py-1.5 font-mono text-xs">
+                          {batchPreview.locked_prefix.end_chapter + 1}
                         </TableCell>
-                        <TableCell className="py-2 text-xs">{item.name}</TableCell>
-                        <TableCell className="py-2 text-right font-mono text-xs">{item.chunk_count}</TableCell>
+                        <TableCell className="py-1.5 font-mono text-xs">
+                          {batchPreview.locked_prefix.patch_sizes.length
+                            ? batchPreview.locked_prefix.patch_sizes.join(", ")
+                            : "—"}
+                        </TableCell>
+                        <TableCell className="py-1.5 text-xs">
+                          <span className="inline-flex items-center gap-1 font-medium text-slate-700">
+                            <Lock className="h-3 w-3" /> Khóa · giữ {batchPreview.locked_prefix.patch_count} patch
+                            {batchPreview.locked_prefix.blocked_patch_index != null
+                              ? ` (tới #${batchPreview.locked_prefix.blocked_patch_index + 1})`
+                              : ""}
+                          </span>
+                        </TableCell>
                       </TableRow>
-                    ))}
+                    )}
+                    {batchPreview.ranges.map((range) => {
+                      const configuredEnd =
+                        range.end_chapter != null && String(range.end_chapter).trim() !== ""
+                          ? Number(range.end_chapter) + 1
+                          : chapterMax + 1;
+                      const fromDisplay = range.fully_locked ? range.start_chapter + 1 : range.effective_start + 1;
+                      const toDisplay = range.fully_locked ? configuredEnd : range.effective_end + 1;
+                      return (
+                        <TableRow key={range.index}>
+                          <TableCell className="py-1.5 font-mono text-xs">{fromDisplay}</TableCell>
+                          <TableCell className="py-1.5 font-mono text-xs">{toDisplay}</TableCell>
+                          <TableCell className="py-1.5 font-mono text-xs">{range.patch_size}</TableCell>
+                          <TableCell className="py-1.5 text-xs">
+                            {range.fully_locked ? (
+                              <span className="text-muted-foreground">Trong vùng khóa — bỏ qua</span>
+                            ) : (
+                              <span>
+                                Tạo <span className="font-mono font-semibold">{range.planned_count}</span> patch
+                                {range.replaced_count > 0 && (
+                                  <span className="text-muted-foreground"> · thay {range.replaced_count} patch cũ</span>
+                                )}
+                              </span>
+                            )}
+                          </TableCell>
+                        </TableRow>
+                      );
+                    })}
                   </TableBody>
                 </Table>
               </div>
-            </div>
-          )}
-        </CardContent>
-      </Card>
 
-      <Card>
-        <CardHeader className="border-b border-border bg-muted/20">
-          <SectionHead
-            icon={FolderOpen}
-            title="Nhận kết quả trong folder ebook"
-            detail="Chép zip thư mục batch tải từ Drive (hoặc thư mục đã giải nén) vào data/books/{bookId}, rồi nhấn Xử lý — app ghép chunk thành patch. WAV/timeline đã ghép sẵn vẫn nhận được."
-          />
-        </CardHeader>
-        <CardContent className="space-y-4 pt-5">
-          <div className="rounded-md border border-border bg-muted/20 px-3 py-2.5">
-            <div className="break-all font-mono text-[11px] text-foreground">{inbox?.path || "Đang tạo folder..."}</div>
-            <div className="mt-1 text-[11px] text-muted-foreground">
-              {inbox?.count || 0} mục chờ · zip/thư mục batch từ Drive, hoặc {bookId}_001.wav + {bookId}_001.timeline.json
-            </div>
-          </div>
-          <div className="flex flex-wrap gap-2">
-            <Button size="sm" variant="outline" onClick={openInbox}>
-              <FolderOpen className="h-4 w-4" /> Mở folder
-            </Button>
-            <Button size="sm" onClick={processInbox} disabled={processingInbox || !inbox?.count}>
-              <Play className="h-4 w-4" /> {processingInbox ? "Đang xử lý..." : "Xử lý file trong folder"}
-            </Button>
-            <Button size="sm" variant="ghost" onClick={loadInbox} disabled={processingInbox}>
-              <RefreshCw className="h-4 w-4" /> Quét lại
-            </Button>
-          </div>
-          <InboxReportList report={inboxReport} />
-          <details className="text-xs text-muted-foreground">
-            <summary className="cursor-pointer font-medium text-foreground">Upload trực tiếp (dự phòng)</summary>
-            <label className="mt-3 inline-flex">
-              <input
-                className="hidden"
-                type="file"
-                multiple
-                accept=".zip,.wav,.json"
-                onChange={(event) => {
-                  uploadResults(event.target.files);
-                  event.currentTarget.value = "";
-                }}
-              />
-              <span className="inline-flex h-9 cursor-pointer items-center gap-2 rounded-md border border-input px-3 text-xs font-medium hover:bg-muted">
-                <Upload className="h-4 w-4" />
-                {uploading ? "Đang upload..." : "Chọn zip batch / WAV / timeline"}
-              </span>
-            </label>
-          </details>
-        </CardContent>
-      </Card>
-
-      <Card>
-        <CardHeader className="border-b border-border bg-muted/20">
-          <SectionHead
-            icon={ListPlus}
-            title="Cập nhật sách (thêm chương mới)"
-            detail="Chương đã có giữ nguyên chỉ số và audio; chỉ chương mới được nạp thêm. Chọn khoảng mục trong file mới để khỏi nạp lại từ đầu."
-          />
-        </CardHeader>
-        <CardContent className="space-y-4 pt-5 text-xs">
-          <div className="flex flex-wrap gap-2">
-            <Button
-              size="sm"
-              variant={updateSource === "stored" ? "default" : "outline"}
-              onClick={() => setUpdateSource("stored")}
-            >
-              EPUB gốc đã lưu
-            </Button>
-            <Button
-              size="sm"
-              variant={updateSource === "upload" ? "default" : "outline"}
-              onClick={() => setUpdateSource("upload")}
-            >
-              <Upload className="h-3.5 w-3.5" /> EPUB mới tải lên
-            </Button>
-          </div>
-
-          {updateSource === "upload" && (
-            <div className="flex flex-wrap items-center gap-2">
-              <label className="inline-flex">
-                <input
-                  className="hidden"
-                  type="file"
-                  accept=".epub"
-                  onChange={(event) => {
-                    setUpdateFile(event.target.files?.[0] || null);
-                    setLastImport("");
-                    event.currentTarget.value = "";
-                  }}
-                />
-                <span className="inline-flex h-8 cursor-pointer items-center gap-2 rounded-md border border-input px-3 text-xs font-medium hover:bg-muted">
-                  <Upload className="h-3.5 w-3.5" /> {updateFile ? "Đổi file khác" : "Chọn file EPUB"}
-                </span>
-              </label>
-              {updateFile ? (
-                <span className="inline-flex min-w-0 items-center gap-2 rounded-md bg-muted/40 px-2.5 py-1.5">
-                  <span className="max-w-64 truncate font-mono text-[11px]">{updateFile.name}</span>
-                  <button
-                    className="text-muted-foreground hover:text-foreground"
-                    title="Bỏ chọn file"
-                    onClick={() => setUpdateFile(null)}
-                  >
-                    <XCircle className="h-3.5 w-3.5" />
-                  </button>
-                </span>
-              ) : (
-                <span className="text-muted-foreground">Chưa chọn file — chọn file rồi bấm Xem trước.</span>
+              {batchPreview.patches.length > 0 && (
+                <details className="border-t border-border px-3 py-2 text-xs">
+                  <summary className="cursor-pointer font-medium text-muted-foreground hover:text-foreground">
+                    Chi tiết {batchPreview.patches.length} patch
+                  </summary>
+                  <div className="mt-2 max-h-56 overflow-auto rounded-md border border-border">
+                    <Table>
+                      <TableHeader className="sticky top-0 bg-card">
+                        <TableRow>
+                          <TableHead>#</TableHead>
+                          <TableHead>Chương</TableHead>
+                          <TableHead>Số chương</TableHead>
+                          <TableHead>Tên</TableHead>
+                          <TableHead>Ghi chú</TableHead>
+                          <TableHead className="text-right">Chunk</TableHead>
+                        </TableRow>
+                      </TableHeader>
+                      <TableBody>
+                        {batchPreview.patches.map((item) => (
+                          <TableRow key={item.patch_index}>
+                            <TableCell className="py-1.5 font-mono text-xs">#{item.patch_index + 1}</TableCell>
+                            <TableCell className="py-1.5 text-xs">
+                              {item.chapter_start + 1}–{item.chapter_end + 1}
+                            </TableCell>
+                            <TableCell
+                              className={cn(
+                                "py-1.5 font-mono text-xs",
+                                item.chapter_no_start == null ? "text-amber-700" : "text-muted-foreground"
+                              )}
+                            >
+                              {item.chapter_no_start == null ? "—" : `${item.chapter_no_start}–${item.chapter_no_end}`}
+                            </TableCell>
+                            <TableCell className="py-1.5 text-xs">{item.name}</TableCell>
+                            <TableCell className="py-1.5 text-xs">
+                              {item.replaces?.length ? (
+                                <span className="rounded bg-amber-50 px-1.5 py-0.5 text-[10px] text-amber-800">
+                                  Gộp từ #{item.replaces.map((index) => index + 1).join(", #")}
+                                </span>
+                              ) : (
+                                <span className="text-muted-foreground">Mới</span>
+                              )}
+                            </TableCell>
+                            <TableCell className="py-1.5 text-right font-mono text-xs">{item.chunk_count}</TableCell>
+                          </TableRow>
+                        ))}
+                      </TableBody>
+                    </Table>
+                  </div>
+                </details>
               )}
             </div>
           )}
+        </CardContent>
+      </Card>
 
-          <div className="grid grid-cols-2 gap-4">
-            <Field label="Từ mục (trong file mới)" hint="1 = đầu file, trống = từ đầu">
-              <input
-                className={fieldClass}
-                type="number"
-                min="1"
-                placeholder="1"
-                value={rangeFrom}
-                onChange={(event) => setRangeFrom(event.target.value)}
-              />
-            </Field>
-            <Field label="Đến mục" hint="Trống = đến hết file">
-              <input
-                className={fieldClass}
-                type="number"
-                min="1"
-                placeholder="Hết file"
-                value={rangeTo}
-                onChange={(event) => setRangeTo(event.target.value)}
-              />
-            </Field>
-          </div>
-
-          <CheckField
-            checked={updateChanged}
-            onChange={setUpdateChanged}
-            label="Ghi đè cả chương đã sửa nội dung (bỏ qua chương đã có audio hoàn thành)"
+      <Card>
+        <CardHeader className={headerClass}>
+          <SectionHead
+            icon={FolderOpen}
+            title="Nhận kết quả audio"
+            action={
+              <span className="font-mono text-[11px] text-muted-foreground">{inbox?.count || 0} mục chờ</span>
+            }
           />
-
+        </CardHeader>
+        <CardContent className="space-y-3 p-4">
           <div className="flex flex-wrap items-center gap-2">
-            <Button
-              size="sm"
-              variant="outline"
-              onClick={previewUpdate}
-              disabled={previewing || working || (updateSource === "upload" && !updateFile)}
+            <div
+              className="min-w-0 flex-1 truncate rounded-md border border-border bg-muted/20 px-2.5 py-1.5 font-mono text-[11px]"
+              title={`Chép zip / thư mục batch từ Drive, hoặc ${bookId}_001.wav + ${bookId}_001.timeline.json vào folder này`}
             >
-              <Eye className="h-3.5 w-3.5" /> {previewing ? "Đang xem..." : "Xem trước"}
+              {inbox?.path || "Đang tạo folder..."}
+            </div>
+            <Button size="sm" variant="outline" onClick={openInbox}>
+              <FolderOpen className="h-3.5 w-3.5" /> Mở
             </Button>
             <Button
               size="sm"
-              onClick={importUpdate}
-              disabled={working || previewing || (updateSource === "upload" && !updateFile)}
+              variant="ghost"
+              className="px-2"
+              onClick={loadInbox}
+              disabled={processingInbox}
+              title="Quét lại"
+              aria-label="Quét lại"
             >
-              <RefreshCw className={cn("h-3.5 w-3.5", working && "animate-spin")} />
-              {working ? "Đang nạp..." : "Nạp chương mới"}
+              <RefreshCw className="h-3.5 w-3.5" />
+            </Button>
+            <Button asChild size="sm" variant="ghost" title="Upload trực tiếp zip batch / WAV / timeline">
+              <label className="cursor-pointer">
+                <input
+                  className="hidden"
+                  type="file"
+                  multiple
+                  accept=".zip,.wav,.json"
+                  onChange={(event) => {
+                    uploadResults(event.target.files);
+                    event.currentTarget.value = "";
+                  }}
+                />
+                <Upload className="h-3.5 w-3.5" /> {uploading ? "Đang upload..." : "Upload"}
+              </label>
+            </Button>
+            <Button size="sm" onClick={processInbox} disabled={processingInbox || !inbox?.count}>
+              <Play className="h-3.5 w-3.5" /> {processingInbox ? "Đang xử lý..." : "Xử lý"}
             </Button>
           </div>
+          <InboxReportList report={inboxReport} />
+        </CardContent>
+      </Card>
 
-          {lastImport && (
-            <div className="rounded-md bg-emerald-50 px-3 py-2 text-emerald-800">{lastImport}</div>
-          )}
+      <Card>
+        <CardHeader className={headerClass}>
+          <SectionHead
+            icon={ListPlus}
+            title="Cập nhật sách"
+            action={
+              <div className="flex rounded-md border border-border bg-card p-0.5">
+                {(
+                  [
+                    { value: "stored", label: "EPUB gốc" },
+                    { value: "upload", label: "EPUB mới" },
+                  ] as const
+                ).map((option) => (
+                  <button
+                    key={option.value}
+                    type="button"
+                    onClick={() => setUpdateSource(option.value)}
+                    className={cn(
+                      "rounded px-2.5 py-1 text-[11px] font-medium transition-colors",
+                      updateSource === option.value
+                        ? "bg-primary text-primary-foreground"
+                        : "text-muted-foreground hover:text-foreground"
+                    )}
+                  >
+                    {option.label}
+                  </button>
+                ))}
+              </div>
+            }
+          />
+        </CardHeader>
+        <CardContent className="space-y-3 p-4 text-xs">
+          <div className="flex flex-wrap items-center gap-2">
+            {updateSource === "upload" && (
+              <>
+                <label className="inline-flex">
+                  <input
+                    className="hidden"
+                    type="file"
+                    accept=".epub"
+                    onChange={(event) => {
+                      setUpdateFile(event.target.files?.[0] || null);
+                      setLastImport("");
+                      event.currentTarget.value = "";
+                    }}
+                  />
+                  <span className="inline-flex h-8 cursor-pointer items-center gap-2 rounded-md border border-input px-3 text-xs font-medium hover:bg-muted">
+                    <Upload className="h-3.5 w-3.5" /> {updateFile ? "Đổi file" : "Chọn file EPUB"}
+                  </span>
+                </label>
+                {updateFile && (
+                  <span className="inline-flex min-w-0 items-center gap-2 rounded-md bg-muted/40 px-2.5 py-1.5">
+                    <span className="max-w-48 truncate font-mono text-[11px]">{updateFile.name}</span>
+                    <button
+                      className="text-muted-foreground hover:text-foreground"
+                      title="Bỏ chọn file"
+                      onClick={() => setUpdateFile(null)}
+                    >
+                      <XCircle className="h-3.5 w-3.5" />
+                    </button>
+                  </span>
+                )}
+              </>
+            )}
+            <input
+              className={cn(fieldClass, "h-8 w-24")}
+              type="number"
+              min="1"
+              placeholder="Từ mục 1"
+              title="Từ mục (trong file EPUB) — trống = từ đầu file"
+              aria-label="Từ mục"
+              value={rangeFrom}
+              onChange={(event) => setRangeFrom(event.target.value)}
+            />
+            <span className="text-muted-foreground">–</span>
+            <input
+              className={cn(fieldClass, "h-8 w-24")}
+              type="number"
+              min="1"
+              placeholder="Hết file"
+              title="Đến mục — trống = đến hết file"
+              aria-label="Đến mục"
+              value={rangeTo}
+              onChange={(event) => setRangeTo(event.target.value)}
+            />
+            <CheckField checked={updateChanged} onChange={setUpdateChanged} label="Ghi đè chương đổi nội dung" />
+            <div className="ml-auto flex items-center gap-2">
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={previewUpdate}
+                disabled={previewing || working || needsFile}
+              >
+                <Eye className="h-3.5 w-3.5" /> {previewing ? "Đang xem..." : "Xem trước"}
+              </Button>
+              <Button size="sm" onClick={importUpdate} disabled={working || previewing || needsFile}>
+                <RefreshCw className={cn("h-3.5 w-3.5", working && "animate-spin")} />
+                {working ? "Đang nạp..." : "Nạp chương mới"}
+              </Button>
+            </div>
+          </div>
+
+          {lastImport && <div className="rounded-md bg-emerald-50 px-3 py-2 text-emerald-800">{lastImport}</div>}
 
           {reimportPlan ? (
-            <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-              <Tile label="Chương đang có" value={reimportPlan.existing_count} />
-              <Tile
-                label={reimportPlan.ranged ? "Trong khoảng chọn" : "Trong EPUB"}
+            <div className="flex flex-wrap gap-x-5 gap-y-1 rounded-md bg-muted/30 px-3 py-2">
+              <PlanStat label="Đang có" value={reimportPlan.existing_count} />
+              <PlanStat
+                label={
+                  reimportPlan.ranged
+                    ? `Mục ${reimportPlan.parsed_start || 1}–${reimportPlan.parsed_end || reimportPlan.parsed_count}`
+                    : "Trong EPUB"
+                }
                 value={reimportPlan.parsed_count}
               />
-              <Tile label="Chương mới" value={reimportPlan.added.length} tone={reimportPlan.added.length ? "good" : undefined} />
-              <Tile label="Nội dung đổi" value={reimportPlan.changed.length} tone={reimportPlan.changed.length ? "warn" : undefined} />
+              <PlanStat label="Không đổi" value={reimportPlan.matched_count} />
+              <PlanStat label="Mới" value={reimportPlan.added.length} tone="good" />
+              <PlanStat label="Đổi nội dung" value={reimportPlan.changed.length} tone="warn" />
             </div>
           ) : (
             <div className="text-muted-foreground">
               {updateSource === "upload"
-                ? "Chọn file EPUB mới rồi bấm Xem trước để biết sẽ thêm những chương nào."
+                ? "Chọn file EPUB rồi bấm Xem trước."
                 : "Không đọc được EPUB gốc — hãy tải file EPUB mới lên."}
             </div>
           )}
 
-          {reimportPlan?.ranged && (
-            <div className="rounded-md bg-muted/40 px-3 py-2 text-muted-foreground">
-              Chỉ xét các mục {reimportPlan.parsed_start || 1}–{reimportPlan.parsed_end || reimportPlan.parsed_count} của
-              file mới; phần ngoài khoảng được bỏ qua.
-            </div>
-          )}
-
           {reimportPlan && reimportPlan.added.length > 0 && (
-            <div className="rounded-md border border-border">
-              <div className="border-b border-border bg-muted/30 px-3 py-2 font-medium">
-                {reimportPlan.added.length} chương sẽ được thêm
-              </div>
-              <div className="max-h-40 overflow-auto">
-                {reimportPlan.added.slice(0, 50).map((chapter, index) => (
-                  <div key={`${chapter.title}-${index}`} className="flex items-center gap-3 border-b border-border px-3 py-1.5 last:border-0">
-                    <span className="font-mono text-[10px] text-muted-foreground">
-                      {chapter.chapter_no ?? "—"}
-                    </span>
-                    <span className="min-w-0 flex-1 truncate">{chapter.title}</span>
-                    <span className="font-mono text-[10px] text-muted-foreground">
-                      {chapter.char_count.toLocaleString("vi-VN")}
-                    </span>
-                  </div>
-                ))}
-              </div>
-            </div>
+            <ChapterList title={`${reimportPlan.added.length} chương sẽ thêm`} more={reimportPlan.added.length - 50}>
+              {reimportPlan.added.slice(0, 50).map((chapter, index) => (
+                <ChapterRow
+                  key={`${chapter.title}-${index}`}
+                  tag={chapter.chapter_no ?? "—"}
+                  title={chapter.title}
+                  meta={chapter.char_count.toLocaleString("vi-VN")}
+                />
+              ))}
+            </ChapterList>
           )}
 
           {reimportPlan && reimportPlan.changed.length > 0 && (
-            <div className="rounded-md border border-amber-200 bg-amber-50/50">
-              <div className="border-b border-amber-200 px-3 py-2 font-medium text-amber-900">
-                {reimportPlan.changed.length} chương đổi nội dung
-                {!updateChanged && " (sẽ giữ nguyên vì chưa bật ghi đè)"}
-              </div>
-              <div className="max-h-40 overflow-auto">
-                {reimportPlan.changed.slice(0, 50).map((chapter) => (
-                  <div key={chapter.chapter_index} className="flex items-center gap-3 border-b border-amber-100 px-3 py-1.5 last:border-0">
-                    <span className="font-mono text-[10px] text-muted-foreground">
-                      #{chapter.chapter_index + 1}
-                    </span>
-                    <span className="min-w-0 flex-1 truncate">{chapter.title}</span>
-                    <span className="font-mono text-[10px] text-muted-foreground">
-                      {chapter.old_char_count.toLocaleString("vi-VN")} → {chapter.new_char_count.toLocaleString("vi-VN")}
-                    </span>
-                  </div>
-                ))}
-              </div>
-            </div>
+            <ChapterList
+              tone="warn"
+              title={`${reimportPlan.changed.length} chương đổi nội dung — ${
+                updateChanged ? "ghi đè (trừ chương đã có audio)" : "giữ nguyên"
+              }`}
+              more={reimportPlan.changed.length - 50}
+            >
+              {reimportPlan.changed.slice(0, 50).map((chapter) => (
+                <ChapterRow
+                  key={chapter.chapter_index}
+                  tag={`#${chapter.chapter_index + 1}${chapter.chapter_no != null ? ` · Ch. ${chapter.chapter_no}` : ""}`}
+                  title={chapter.title}
+                  meta={`${chapter.old_char_count.toLocaleString("vi-VN")} → ${chapter.new_char_count.toLocaleString("vi-VN")}`}
+                />
+              ))}
+            </ChapterList>
           )}
 
-          <div className="border-t border-border pt-4">
-            <div className="mb-2 font-medium">
-              Patch bổ sung
-              {extendPlan ? ` · ${extendPlan.uncovered_chapters} chương chưa có patch` : ""}
-            </div>
-            {extendPlan && extendPlan.patches.length > 0 ? (
-              <div className="space-y-2">
-                <div className="flex flex-wrap gap-1">
-                  {extendPlan.patches.map((patch) => (
-                    <span key={patch.patch_index} className="rounded bg-muted px-2 py-1 font-mono text-[10px]">
-                      #{patch.patch_index + 1} · Ch. {patch.chapter_start + 1}–{patch.chapter_end + 1} · {patch.chunk_count} chunk
-                    </span>
-                  ))}
-                </div>
-                <Button size="sm" onClick={extendPatches} disabled={working}>
-                  <ListPlus className="h-3.5 w-3.5" /> Thêm {extendPlan.patches.length} patch mới
+          {reimportPlan && reimportPlan.removed.length > 0 && (
+            <ChapterList
+              tone="muted"
+              title={`${reimportPlan.removed.length} chương không còn trong EPUB mới — giữ nguyên`}
+              more={reimportPlan.removed.length - 30}
+            >
+              {reimportPlan.removed.slice(0, 30).map((chapter) => (
+                <ChapterRow key={chapter.chapter_index} tag={`#${chapter.chapter_index + 1}`} title={chapter.title} />
+              ))}
+            </ChapterList>
+          )}
+
+          <div className="space-y-2 border-t border-border pt-3">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="font-medium">Patch bổ sung</span>
+              <span className="text-muted-foreground">
+                {extendPlan?.patches.length
+                  ? `${extendPlan.uncovered_chapters} chương chưa có patch`
+                  : "Mọi chương đã có patch"}
+              </span>
+              {extendPlan && extendPlan.patches.length > 0 && (
+                <Button
+                  size="sm"
+                  className="ml-auto"
+                  onClick={extendPatches}
+                  disabled={working}
+                  title="Patch cuối chưa có video được gộp lại cho đủ số chương/patch"
+                >
+                  <ListPlus className="h-3.5 w-3.5" />
+                  {extendPlan.patches.some((patch) => patch.replaces?.length)
+                    ? `Gộp & tạo ${extendPlan.patches.length} patch`
+                    : `Thêm ${extendPlan.patches.length} patch`}
                 </Button>
-              </div>
-            ) : (
-              <div className="text-muted-foreground">
-                Mọi chương đều đã nằm trong một patch — không cần tạo thêm.
+              )}
+            </div>
+            {extendPlan && extendPlan.patches.length > 0 && (
+              <div className="flex flex-wrap gap-1">
+                {extendPlan.patches.map((patch) => (
+                  <span key={patch.patch_index} className="rounded bg-muted px-2 py-1 font-mono text-[10px]">
+                    #{patch.patch_index + 1} · Ch. {patch.chapter_start + 1}–{patch.chapter_end + 1} · {patch.chunk_count} chunk
+                    {patch.replaces?.length ? ` · gộp từ #${patch.replaces.map((i) => i + 1).join(", #")}` : ""}
+                  </span>
+                ))}
               </div>
             )}
           </div>
         </CardContent>
       </Card>
+    </div>
+  );
+}
+
+function PlanStat({ label, value, tone }: { label: string; value: number; tone?: "good" | "warn" }) {
+  return (
+    <span className="inline-flex items-baseline gap-1.5">
+      <span className="text-muted-foreground">{label}</span>
+      <span
+        className={cn(
+          "font-mono font-semibold",
+          value > 0 && tone === "good" && "text-emerald-600",
+          value > 0 && tone === "warn" && "text-amber-600"
+        )}
+      >
+        {value}
+      </span>
+    </span>
+  );
+}
+
+function ChapterList({
+  title,
+  tone,
+  more,
+  children,
+}: {
+  title: string;
+  tone?: "warn" | "muted";
+  more: number;
+  children: React.ReactNode;
+}) {
+  return (
+    <div
+      className={cn(
+        "rounded-md border",
+        tone === "warn" ? "border-amber-200 bg-amber-50/50" : tone === "muted" ? "border-slate-200 bg-slate-50/70" : "border-border"
+      )}
+    >
+      <div
+        className={cn(
+          "border-b px-3 py-1.5 font-medium",
+          tone === "warn" ? "border-amber-200 text-amber-900" : tone === "muted" ? "border-slate-200 text-slate-800" : "border-border bg-muted/30"
+        )}
+      >
+        {title}
+      </div>
+      <div className="max-h-36 overflow-auto">
+        {children}
+        {more > 0 && <div className="px-3 py-1 text-[11px] text-muted-foreground">… và {more} chương nữa.</div>}
+      </div>
+    </div>
+  );
+}
+
+function ChapterRow({ tag, title, meta }: { tag: React.ReactNode; title: string; meta?: string }) {
+  return (
+    <div className="flex items-center gap-3 border-b border-border/60 px-3 py-1 last:border-0">
+      <span className="shrink-0 font-mono text-[10px] text-muted-foreground">{tag}</span>
+      <span className="min-w-0 flex-1 truncate">{title}</span>
+      {meta && <span className="shrink-0 font-mono text-[10px] text-muted-foreground">{meta}</span>}
     </div>
   );
 }

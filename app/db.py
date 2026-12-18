@@ -63,6 +63,7 @@ CREATE TABLE IF NOT EXISTS patch (
     chapter_no_start INTEGER,
     chapter_no_end   INTEGER,
     name            TEXT,
+    patch_size      INTEGER,
     chunk_count     INTEGER NOT NULL DEFAULT 0,
     chunk_count_exact INTEGER NOT NULL DEFAULT 0,
     next_chunk_index INTEGER NOT NULL DEFAULT 0,
@@ -1164,6 +1165,7 @@ def _migrate(conn: sqlite3.Connection) -> None:
         "source_snapshot_json": "TEXT",
         "source_stale_at": "TEXT",
         "source_stale_reason": "TEXT",
+        "patch_size": "INTEGER",
     }.items():
         if name not in platform_patch_existing:
             conn.execute(f"ALTER TABLE patch ADD COLUMN {name} {definition}")

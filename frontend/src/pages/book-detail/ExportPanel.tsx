@@ -46,10 +46,14 @@ export function ExportPanel({
   const [accountId, setAccountId] = useState("");
   const [exporting, setExporting] = useState(false);
   const [saving, setSaving] = useState(false);
-  const [kaggleAutoVideo, setKaggleAutoVideo] = useState(true);
-  const [kaggleAutoUpload, setKaggleAutoUpload] = useState(false);
+  const kaggleAutoUpload = settings.autoUploadYoutube ?? false;
+  const kaggleAutoVideo = kaggleAutoUpload || (settings.autoCreateVideo ?? true);
   /** "" = tự chọn tài khoản Kaggle đang rảnh; id = chạy đúng tài khoản này. */
-  const [kaggleAccountId, setKaggleAccountId] = useState("");
+  const kaggleAccountId = settings.kaggleAccountId || "";
+  const setKaggleAutoVideo = (value: boolean) => onSettingsChange({ autoCreateVideo: value });
+  const setKaggleAutoUpload = (value: boolean) =>
+    onSettingsChange({ autoUploadYoutube: value, ...(value ? { autoCreateVideo: true } : {}) });
+  const setKaggleAccountId = (value: string) => onSettingsChange({ kaggleAccountId: value });
   const kaggleStatusLabel: Record<KaggleAccount["status"], string> = {
     idle: "sẵn sàng", busy: "đang chạy", cooldown: "hết quota", disabled: "đã tắt",
   };
@@ -58,6 +62,7 @@ export function ExportPanel({
     if (!kaggleAccountId) return;
     const chosen = kaggleAccounts.find((account) => String(account.id) === kaggleAccountId);
     if (!chosen || chosen.status === "disabled") setKaggleAccountId("");
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [kaggleAccounts, kaggleAccountId]);
 
   const { targetIds, skipped, usingSelection } = useMemo(() => {
@@ -111,6 +116,9 @@ export function ExportPanel({
         voice_id: settings.voiceId,
         max_chars: settings.maxChars ? Number(settings.maxChars) : 1200,
         with_effects: settings.withEffects,
+        auto_create_video: kaggleAutoVideo,
+        auto_upload_youtube: kaggleAutoUpload,
+        kaggle_account_id: kaggleAccountId ? Number(kaggleAccountId) : 0,
       });
       onMessage("Đã lưu cấu hình Export Colab / Kaggle.");
     } catch (error) {
@@ -460,10 +468,7 @@ export function ExportPanel({
               <span className="hidden h-3 w-px bg-border sm:block" aria-hidden />
               <CheckField
                 checked={kaggleAutoUpload}
-                onChange={(value) => {
-                  setKaggleAutoUpload(value);
-                  if (value) setKaggleAutoVideo(true);
-                }}
+                onChange={setKaggleAutoUpload}
                 label="Up YouTube"
               />
               <span className="hidden h-3 w-px bg-border sm:block" aria-hidden />

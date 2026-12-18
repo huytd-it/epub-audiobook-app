@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
-import { AlertTriangle, AudioLines, CheckCircle2, Download, Eye, ListChecks, Play, Replace, Search, Square } from "lucide-react";
+import { AlertTriangle, AudioLines, CheckCircle2, ChevronDown, ChevronUp, Download, Eye, ListChecks, Play, Replace, Search, Square } from "lucide-react";
 import { api, Chapter, Patch, post, postJson, VoiceItem } from "@/api";
 import { Button } from "@/components/ui/button";
 import { Progress } from "@/components/ui/progress";
@@ -75,6 +75,7 @@ export function PatchPreviewDialog({
   const [replacement, setReplacement] = useState("");
   const [isRegex, setIsRegex] = useState(false);
   const [replacing, setReplacing] = useState(false);
+  const [activeMatch, setActiveMatch] = useState(0);
   const [tocSearch, setTocSearch] = useState("");
   const [quickModelId, setQuickModelId] = useState(defaultModelId);
   const [quickVoiceId, setQuickVoiceId] = useState(defaultVoiceId);
@@ -136,8 +137,102 @@ export function PatchPreviewDialog({
     );
   }, [patchChapters, tocSearch]);
 
+  const searchPattern = useMemo(() => {
+    const needle = search.trim();
+    if (!needle) return null;
+    try {
+      return new RegExp(isRegex ? needle : needle.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi");
+    } catch {
+      return null;
+    }
+  }, [search, isRegex]);
+
+  const searchMatches = useMemo(() => {
+    const byChapter: Record<number, { start: number; end: number; id: number }[]> = {};
+    const all: { chapterIndex: number; start: number; end: number; id: number }[] = [];
+    if (!search.trim() || !searchPattern) return { byChapter, all };
+    for (const chapter of patchChapters) {
+      const text = chapterTexts[chapter.chapter_index] || "";
+      if (!text) continue;
+      const re = new RegExp(searchPattern.source, "gi");
+      let match: RegExpExecArray | null;
+      const list: { start: number; end: number; id: number }[] = [];
+      while ((match = re.exec(text))) {
+        if (match[0].length === 0) {
+          re.lastIndex += 1;
+          continue;
+        }
+        const entry = { start: match.index, end: match.index + match[0].length, id: all.length };
+        list.push(entry);
+        all.push({ ...entry, chapterIndex: chapter.chapter_index });
+      }
+      byChapter[chapter.chapter_index] = list;
+    }
+    return { byChapter, all };
+  }, [chapterTexts, patchChapters, search, searchPattern]);
+
+  useEffect(() => {
+    setActiveMatch(0);
+  }, [search, isRegex, patch?.id, open]);
+
+  const jumpToMatch = (index: number) => {
+    const total = searchMatches.all.length;
+    if (!total) return;
+    const next = ((index % total) + total) % total;
+    setActiveMatch(next);
+    requestAnimationFrame(() => {
+      document
+        .getElementById(`patch-search-match-${next}`)
+        ?.scrollIntoView({ block: "center", behavior: "smooth" });
+    });
+  };
+
+  const renderChapterText = (chapter: Chapter) => {
+    const text = chapterTexts[chapter.chapter_index] || "Chương không có nội dung.";
+    const matches = searchMatches.byChapter[chapter.chapter_index] || [];
+    if (!matches.length) return text;
+    const nodes: React.ReactNode[] = [];
+    let cursor = 0;
+    for (const match of matches) {
+      if (match.start > cursor) nodes.push(text.slice(cursor, match.start));
+      nodes.push(
+        <mark
+          key={match.id}
+          id={`patch-search-match-${match.id}`}
+          className={cn(
+            "rounded px-0.5 text-foreground",
+            match.id === activeMatch ? "bg-amber-400" : "bg-yellow-200"
+          )}
+        >
+          {text.slice(match.start, match.end)}
+        </mark>
+      );
+      cursor = match.end;
+    }
+    if (cursor < text.length) nodes.push(text.slice(cursor));
+    return nodes;
+  };
+
+  const reloadChapterTexts = async () => {
+    if (!patch) return;
+    const patchChaptersForLoad = chapters.filter(
+      (chapter) => chapter.chapter_index >= patch.chapter_start && chapter.chapter_index <= patch.chapter_end
+    );
+    try {
+      const items = await Promise.all(
+        patchChaptersForLoad.map(async (chapter) => [
+          chapter.chapter_index,
+          await api<string>(`/books/${bookId}/normalization/preview?chapter_index=${chapter.chapter_index}`),
+        ] as const)
+      );
+      setChapterTexts(Object.fromEntries(items));
+    } catch (error) {
+      onMessage(errorText(error));
+    }
+  };
+
   const replaceAllPatches = async () => {
-    if (!search) return;
+    if (!search.trim() || !searchPattern) return;
     setReplacing(true);
     try {
       const result = await postJson<{ replacements: number; changed_patches: number }>(
@@ -149,6 +244,7 @@ export function PatchPreviewDialog({
           ? `Đã thay ${result.replacements} chỗ trên ${result.changed_patches} patch.`
           : "Không tìm thấy chuỗi nào để thay."
       );
+      if (result.replacements) await reloadChapterTexts();
     } catch (error) {
       onMessage(errorText(error));
     } finally {
@@ -194,6 +290,15 @@ export function PatchPreviewDialog({
         <Progress value={percent} className="h-1.5 shrink-0" />
 
         <div className="min-h-0 space-y-4 overflow-y-auto pr-1">
+        {patch?.content_changed && (
+          <div className="flex items-start gap-2 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] text-amber-900">
+            <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+            <span>
+              <span className="font-semibold">Nội dung patch đã thay đổi</span> so với lúc tạo audio
+              {patch.content_change_reason ? `: ${patch.content_change_reason}` : "."} Nên tạo lại audio cho patch này.
+            </span>
+          </div>
+        )}
         <div className="grid gap-2 rounded-md border border-border bg-muted/20 p-3 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] sm:items-end">
           <Field label="TTS model (chỉ Patch này)">
             <select className={selectClass} value={quickModelId} onChange={(event) => setQuickModelId(event.target.value)}>
@@ -239,30 +344,103 @@ export function PatchPreviewDialog({
 
         <div className="rounded-md border border-border bg-muted/20 p-3">
           <div className="mb-2 flex items-center gap-1.5 text-xs font-semibold">
-            <Replace className="h-3.5 w-3.5" /> Tìm và thay thế toàn bộ patches
+            <Search className="h-3.5 w-3.5" /> Tìm kiếm trong patch
           </div>
-          <div className="grid gap-2 sm:grid-cols-[1fr_1fr_auto_auto] sm:items-center">
+          <div className="grid gap-2 sm:grid-cols-[1fr_auto] sm:items-center">
             <input
               className={cn(fieldClass, "font-mono text-xs")}
-              placeholder="Tìm..."
+              placeholder="Nhập từ khóa cần tìm..."
               value={search}
               onChange={(event) => setSearch(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === "Enter") {
+                  event.preventDefault();
+                  jumpToMatch(activeMatch + (searchMatches.all.length ? 1 : 0));
+                }
+              }}
+              aria-label="Tìm trong nội dung patch"
             />
-            <input
-              className={cn(fieldClass, "font-mono text-xs")}
-              placeholder="Thay bằng..."
-              value={replacement}
-              onChange={(event) => setReplacement(event.target.value)}
-            />
-            <label className="flex items-center gap-1.5 text-xs font-medium">
-              <input type="checkbox" className={checkboxClass} checked={isRegex} onChange={(event) => setIsRegex(event.target.checked)} />
-              Regex
-            </label>
-            <Button size="sm" disabled={!search || replacing} onClick={replaceAllPatches}>
-              <Search className="h-3.5 w-3.5" /> {replacing ? "Đang thay..." : "Thay tất cả"}
-            </Button>
+            <div className="flex items-center gap-1.5">
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={!search.trim() || !searchPattern || !searchMatches.all.length}
+                onClick={() => jumpToMatch(activeMatch + 1)}
+                title="Chuyển tới kết quả tiếp theo (không thay thế dữ liệu)"
+              >
+                <Search className="h-3.5 w-3.5" />
+                {search.trim()
+                  ? searchMatches.all.length
+                    ? `Tìm tiếp (${activeMatch + 1}/${searchMatches.all.length})`
+                    : "Không có kết quả"
+                  : "Tìm"}
+              </Button>
+              {searchMatches.all.length > 1 && (
+                <>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    className="px-2"
+                    onClick={() => jumpToMatch(activeMatch - 1)}
+                    title="Kết quả trước"
+                    aria-label="Kết quả trước"
+                  >
+                    <ChevronUp className="h-3.5 w-3.5" />
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    className="px-2"
+                    onClick={() => jumpToMatch(activeMatch + 1)}
+                    title="Kết quả sau"
+                    aria-label="Kết quả sau"
+                  >
+                    <ChevronDown className="h-3.5 w-3.5" />
+                  </Button>
+                </>
+              )}
+            </div>
           </div>
-          <p className="mt-2 text-[11px] text-muted-foreground">Thao tác này áp dụng cho toàn bộ patch của sách, bao gồm các patch đã sửa thủ công.</p>
+          {search.trim() && !searchPattern && (
+            <p className="mt-1.5 text-[11px] text-red-700">Biểu thức Regex không hợp lệ.</p>
+          )}
+          {searchPattern && searchMatches.all.length === 0 && !loading && (
+            <p className="mt-1.5 text-[11px] text-muted-foreground">Không tìm thấy kết quả nào trong patch này.</p>
+          )}
+          {searchPattern && searchMatches.all.length > 0 && (
+            <p className="mt-1.5 text-[11px] text-muted-foreground">
+              {searchMatches.all.length} kết quả — bấm “Tìm tiếp” hoặc Enter để chuyển tới kết quả tiếp theo.
+            </p>
+          )}
+          <div className="mt-3 border-t border-border pt-3">
+            <div className="mb-2 flex items-center gap-1.5 text-xs font-semibold">
+              <Replace className="h-3.5 w-3.5" /> Thay thế toàn bộ patches
+            </div>
+            <div className="grid gap-2 sm:grid-cols-[1fr_auto_auto] sm:items-center">
+              <input
+                className={cn(fieldClass, "font-mono text-xs")}
+                placeholder="Thay bằng... (để trống = xóa)"
+                value={replacement}
+                onChange={(event) => setReplacement(event.target.value)}
+              />
+              <label className="flex items-center gap-1.5 text-xs font-medium">
+                <input type="checkbox" className={checkboxClass} checked={isRegex} onChange={(event) => setIsRegex(event.target.checked)} />
+                Regex
+              </label>
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={!search.trim() || !searchPattern || replacing}
+                onClick={replaceAllPatches}
+              >
+                {replacing ? "Đang thay..." : "Thay tất cả"}
+              </Button>
+            </div>
+            <p className="mt-2 text-[11px] text-muted-foreground">
+              Tìm kiếm chỉ đánh dấu và cuộn tới kết quả, không sửa dữ liệu. Nút “Thay tất cả” mới ghi thay thế vào
+              toàn bộ patch của sách (kể cả patch đã sửa thủ công).
+            </p>
+          </div>
         </div>
 
         <div className="grid h-[60vh] min-h-[280px] overflow-hidden rounded-md border border-border md:grid-cols-[15rem_minmax(0,1fr)]">
@@ -306,7 +484,7 @@ export function PatchPreviewDialog({
                 <section key={chapter.id} id={`patch-chapter-${chapter.chapter_index}`} className="scroll-mt-4">
                   <h3 className="mb-2 font-semibold text-foreground">{chapter.title || `Chương ${chapter.chapter_no ?? chapter.chapter_index + 1}`}</h3>
                   <div className="whitespace-pre-wrap font-mono text-[11px] text-muted-foreground">
-                    {chapterTexts[chapter.chapter_index] || "Chương không có nội dung."}
+                    {renderChapterText(chapter)}
                   </div>
                 </section>
               ))

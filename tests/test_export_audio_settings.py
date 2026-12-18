@@ -34,6 +34,9 @@ def test_export_audio_settings_use_remote_defaults_instead_of_local_config(tmp_p
         "voice_id": "",
         "max_chars": 1200,
         "with_effects": False,
+        "auto_create_video": True,
+        "auto_upload_youtube": False,
+        "kaggle_account_id": 0,
     }
 
 
@@ -56,6 +59,9 @@ def test_saved_export_audio_settings_do_not_change_local_config(tmp_path, monkey
         "voice_id": "vi",
         "max_chars": 450,
         "with_effects": False,
+        "auto_create_video": True,
+        "auto_upload_youtube": False,
+        "kaggle_account_id": 0,
     }
     assert local_response.json() == {
         "model_id": "edge-tts",
