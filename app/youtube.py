@@ -3094,6 +3094,13 @@ def postprocess_upload(conn: sqlite3.Connection, upload_id: int) -> dict:
                 "UPDATE youtube_uploads SET thumbnail_status='done' WHERE id=?",
                 (upload_id,),
             )
+            if thumbnail_path:
+                # Ghi lại bản đang ở trên YouTube để biết khi nào cần cập nhật lại.
+                conn.execute(
+                    """UPDATE patch SET thumbnail_pushed_path=?
+                        WHERE id=(SELECT patch_id FROM patch_pipeline WHERE youtube_upload_id=?)""",
+                    (thumbnail_path, upload_id),
+                )
             conn.commit()
 
         if row["playlist_status"] != "done":

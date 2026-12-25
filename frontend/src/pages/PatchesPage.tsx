@@ -9,6 +9,7 @@ import { Badge } from "@/components/ui/badge";
 import { Progress } from "@/components/ui/progress";
 import { Input } from "@/components/ui/input";
 import { TabBar, checkboxClass } from "@/pages/book-detail/parts";
+import { PatchThumbnail, PatchThumbnailDialog, useThumbnailVersions } from "@/pages/book-detail/PatchThumbnail";
 import { showToast } from "@/components/ui/toast";
 import { timeAgo } from "@/lib/recentBooks";
 
@@ -79,12 +80,16 @@ const PatchRow = React.memo(function PatchRow({
   busy,
   onToggle,
   onContinue,
+  onPreviewThumbnail,
+  thumbnailVersion,
 }: {
   item: PatchOverviewItem;
   checked: boolean;
   busy: boolean;
   onToggle: (patchId: number, on: boolean) => void;
   onContinue: (patchIds: number[]) => void;
+  onPreviewThumbnail: (item: PatchOverviewItem) => void;
+  thumbnailVersion?: number;
 }) {
   const meta = PHASE_META[item.phase];
   const canContinue = CONTINUABLE.has(item.phase);
@@ -107,6 +112,19 @@ const PatchRow = React.memo(function PatchRow({
         onChange={(e) => onToggle(item.patch_id, e.target.checked)}
         aria-label={`Chọn patch #${item.patch_index + 1}`}
       />
+
+      {/* Thumbnail: click xem lớn, không đổi lựa chọn dòng */}
+      <div className="hidden shrink-0 sm:block">
+        <PatchThumbnail
+          bookId={item.book_id}
+          patchId={item.patch_id}
+          label={item.name || `#${item.patch_index + 1}`}
+          hasPatchImage={item.has_patch_image}
+          thumbnailReady={item.thumbnail_status === "done"}
+          version={thumbnailVersion}
+          onPreview={() => onPreviewThumbnail(item)}
+        />
+      </div>
 
       {/* Main info: book + patch name */}
       <div className="min-w-0 flex-1">
@@ -184,6 +202,8 @@ export function PatchesPage() {
   const [error, setError] = useState<string | null>(null);
   const [selected, setSelected] = useState<Set<number>>(new Set());
   const [busy, setBusy] = useState(false);
+  const [previewItem, setPreviewItem] = useState<PatchOverviewItem | null>(null);
+  const { versions: thumbnailVersions, bump: bumpThumbnail } = useThumbnailVersions();
 
   useEffect(() => {
     const timer = window.setTimeout(() => { setQuery(search.trim()); setPage(1); }, 300);
@@ -307,6 +327,7 @@ export function PatchesPage() {
                 onChange={selectAll}
                 aria-label="Chọn tất cả"
               />
+              <div className="hidden w-24 shrink-0 text-center sm:block">Thumbnail</div>
               <div className="min-w-0 flex-1">Sách / Patch</div>
               <div className="hidden w-28 shrink-0 text-center sm:block">TTS</div>
               <div className="w-24 shrink-0 text-center">Trạng thái</div>
@@ -322,11 +343,27 @@ export function PatchesPage() {
                 busy={busy}
                 onToggle={toggle}
                 onContinue={continuePatches}
+                onPreviewThumbnail={setPreviewItem}
+                thumbnailVersion={thumbnailVersions[item.patch_id]}
               />
             ))}
           </CardContent>
         </Card>
       ) : null}
+
+      <PatchThumbnailDialog
+        bookId={previewItem?.book_id ?? ""}
+        patch={
+          previewItem
+            ? { id: previewItem.patch_id, patch_index: previewItem.patch_index, name: previewItem.name }
+            : null
+        }
+        hasPatchImage={previewItem?.has_patch_image}
+        open={previewItem !== null}
+        onOpenChange={(open) => !open && setPreviewItem(null)}
+        onMessage={(message) => showToast(message, "info")}
+        onRegenerated={bumpThumbnail}
+      />
 
       {data && data.total_pages > 1 && (
         <div className="flex items-center justify-end gap-2 text-xs text-muted-foreground">

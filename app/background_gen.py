@@ -145,8 +145,13 @@ def build_patch_prompt(style: str, scene: str, genre_tags: str = "") -> str:
     return _assemble_prompt(scene, genre_desc, style_desc)
 
 
-def roll_variation(rng: random.Random | None = None) -> dict:
-    """Fresh random style + scene + seed for a NEW patch background job.
+def roll_variation(rng: random.Random | None = None, *, style: str | None = None) -> dict:
+    """Fresh random scene + seed for a NEW patch background job.
+
+    ``style`` cho phép khóa phong cách theo cả cuốn sách (mọi tập cùng một
+    style, chỉ scene/seed đổi) để thumbnail đồng bộ thương hiệu mà vẫn khác
+    ảnh. Không truyền thì rút style ngẫu nhiên như trước — hành vi cũ của
+    các job đã enqueue không đổi.
 
     Called once per job (on its first attempt) and persisted into the job
     payload: later retries of the same job reuse the same variation, so they
@@ -154,8 +159,9 @@ def roll_variation(rng: random.Random | None = None) -> dict:
     patch always rolls a different draw.
     """
     rng = rng or random
+    chosen_style = style if style in STYLES else rng.choice(_STYLES_ORDERED)
     return {
-        "style": rng.choice(_STYLES_ORDERED),
+        "style": chosen_style,
         "scene": rng.choice(_SCENE_DESCRIPTORS),
         "seed": rng.randrange(2**31 - 1),
     }

@@ -13,6 +13,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 import soundfile as sf
+from app.audio_info import audio_info
 
 from app import audio_merge, chunk_store, repository, subtitle_gen
 from app.audio_mastering import level_chunk_loudness, normalize_wav_in_place
@@ -492,7 +493,7 @@ def synthesize_patch(
         audio_merge.atomic_write_wav(audio_path, lambda p: audio_merge.concat_chunks_to_wav(wavs, sample_rate, p, pause_ms=pauses))
         _apply_effects(ctx.conn, with_effects, audio_path, plan)
         normalize_wav_in_place(audio_path)
-        audio_merge.try_write_timeline(timeline_path, sample_rate, chapters, sf.info(audio_path).frames)
+        audio_merge.try_write_timeline(timeline_path, sample_rate, chapters, audio_info(audio_path).frames)
         subtitle_gen.try_generate(subtitle_path, plan, frame_counts, sample_rate, pauses)
         ctx.progress(total, total, phase="synthesizing")
         return audio_path, total
@@ -622,7 +623,7 @@ def merge_patch_audio(conn, plan: list[dict], chunk_paths: list[str], frame_coun
     _apply_effects(conn, with_effects, audio_path, plan)
     normalize_wav_in_place(audio_path)
     audio_merge.try_write_timeline(audio_path_obj.with_suffix(".timeline.json"), sample_rate, chapters,
-                                   sf.info(audio_path).frames)
+                                   audio_info(audio_path).frames)
     subtitle_gen.try_generate(audio_path_obj.with_suffix(".ass"), plan, frame_counts, sample_rate, pauses)
 
 

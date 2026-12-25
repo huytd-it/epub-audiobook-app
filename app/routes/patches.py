@@ -567,12 +567,17 @@ def get_patch_overlay_image(request: Request, book_id: int, patch_id: int):
             raise HTTPException(status_code=404, detail="book not found")
         branding = get_effective_branding_config(conn, book)
     force = request.query_params.get("force") in {"1", "true"}
-    overlay = image_overlay.ensure_patch_overlay(
-        book, patch, settings.default_font_path or None,
-        background_path=patch.image_path or None,
-        force=force,
-        branding=branding,
-    )
+    if image_overlay.vault_thumbnail_source(patch) is not None:
+        # Thumbnail thật của tập là ảnh lấy từ MediaVault.
+        overlay = image_overlay.ensure_patch_thumbnail(
+            book, patch, settings.default_font_path or None, force=force, branding=branding)
+    else:
+        overlay = image_overlay.ensure_patch_overlay(
+            book, patch, settings.default_font_path or None,
+            background_path=patch.image_path or None,
+            force=force,
+            branding=branding,
+        )
     if overlay and Path(overlay).exists():
         return FileResponse(str(overlay), media_type="image/png")
     # Fall back to the raw patch/book background so the row still shows something.
@@ -1183,6 +1188,75 @@ def import_patch_from_drive(request: Request, book_id: int, patch_id: int):
         raise HTTPException(status_code=500, detail=f"Drive Desktop import failed: {exc}")
 
     return RedirectResponse(url=f"/books/{book_id}/patches/{patch_id}/chunks", status_code=303)
+
+
+@router.post("/books/{book_id}/patches/backgrounds/generate")
+async def generate_patch_backgrounds(request: Request, book_id: int):
+    """Xếp hàng tạo ảnh nền AI riêng cho từng patch (Pollinations, miễn phí).
+
+    Body JSON: ``{"style": "realistic", "patch_ids": [...], "only_missing": true}``.
+    - ``style`` khóa phong cách theo cả sách và lưu vào ``overlay_config``
+      (``ai_background_style``) để lần sau mặc định đúng style đã chọn; bỏ trống
+      thì dùng style đã lưu, chưa có thì job tự rút ngẫu nhiên.
+    - ``patch_ids`` bỏ trống = mọi patch của sách; ``only_missing`` (mặc định
+      true) bỏ qua patch đã có ``image_path`` để không vẽ lại ảnh cũ.
+    Mỗi patch là một job ``background_gen`` riêng (dedupe theo patch, retry giữ
+    nguyên seed) — tiến độ xem ở trang Queue. Lỗi mạng ở một patch không chặn
+    các patch khác, cũng không chặn publish (thumbnail fallback về nền chung).
+    """
+    from app import background_gen
+
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+    style = str(body.get("style") or "").strip()
+    if style and style not in background_gen.STYLES:
+        raise HTTPException(400, f"style không hợp lệ (đã có: {', '.join(sorted(background_gen.STYLES))})")
+    only_missing = body.get("only_missing", True) is not False
+    raw_ids = body.get("patch_ids") or []
+
+    with locked_conn(request) as conn:
+        book = repository.get_book(conn, book_id)
+        if book is None:
+            raise HTTPException(404, "book not found")
+        cfg = image_overlay.parse_overlay_config(book.overlay_config)
+        effective_style = style or cfg.get("ai_background_style") or ""
+        if style and style != cfg.get("ai_background_style"):
+            cfg["ai_background_style"] = style
+            conn.execute(
+                "UPDATE book SET overlay_config = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                (json.dumps(cfg, ensure_ascii=False), book_id),
+            )
+            conn.commit()
+        all_patches = repository.list_patches(conn, book_id)
+        if raw_ids:
+            wanted = {int(pid) for pid in raw_ids if isinstance(pid, int) or str(pid).isdigit()}
+            targets = [p for p in all_patches if p.id in wanted]
+        else:
+            targets = list(all_patches)
+        if only_missing:
+            targets = [p for p in targets if not p.image_path]
+        queued = 0
+        for patch in targets:
+            payload = {"patch_id": patch.id, "book_id": book_id}
+            if effective_style:
+                payload["style"] = effective_style
+            if store.enqueue(
+                conn, "background_gen", payload=payload,
+                book_id=book_id, patch_id=patch.id,
+                dedupe_key=f"background_gen:patch={patch.id}",
+            ) is not None:
+                queued += 1
+    return JSONResponse({
+        "ok": True,
+        "queued": queued,
+        "skipped": len(targets) - queued,
+        "targets": len(targets),
+        "style": effective_style or None,
+    })
 
 
 @router.post("/books/{book_id}/patches/{patch_id}/background")

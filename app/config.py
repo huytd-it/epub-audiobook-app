@@ -113,6 +113,10 @@ class Settings(BaseSettings):
     # If empty or file not found, Pillow falls back to its built-in bitmap font.
     default_font_path: str = ""
 
+    # MediaVault (D:\Tools\mediavault) chạy cùng máy: nguồn video để tạo thumbnail
+    # đa dạng cho từng tập. Chỉ nghe loopback nên luôn gọi từ backend này.
+    mediavault_url: str = "http://127.0.0.1:8771"
+
     # Maximum music file size in MB for uploads to the music library.
     music_max_size_mb: int = 20
 

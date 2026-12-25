@@ -161,7 +161,7 @@ def test_handle_rolls_a_different_variation_for_a_new_patch(conn, monkeypatch):
         {"style": "anime", "scene": background_gen._SCENE_DESCRIPTORS[0], "seed": 1},
         {"style": "watercolor", "scene": background_gen._SCENE_DESCRIPTORS[3], "seed": 2},
     ])
-    monkeypatch.setattr(background_gen, "roll_variation", lambda: next(draws))
+    monkeypatch.setattr(background_gen, "roll_variation", lambda style=None: next(draws))
     book_id = _seed_book(conn)
     patch_a = _seed_patch(conn, book_id, 0)
     patch_b = _seed_patch(conn, book_id, 1)
@@ -174,6 +174,72 @@ def test_handle_rolls_a_different_variation_for_a_new_patch(conn, monkeypatch):
     ).fetchall()
     variations = {row["patch_id"]: json.loads(row["payload_json"])["variation"] for row in rows}
     assert variations[patch_a] != variations[patch_b]
+
+
+def test_handle_locks_style_from_payload_across_patches(conn, monkeypatch):
+    """Style khóa theo sách (Phase 2): payload mang style thì mọi patch dùng
+    đúng style đó, scene/seed vẫn rút riêng từng tập."""
+    monkeypatch.setattr(background_gen.requests, "get", lambda *a, **k: FakeResponse())
+    book_id = _seed_book(conn)
+    patch_a = _seed_patch(conn, book_id, 0)
+    patch_b = _seed_patch(conn, book_id, 1)
+
+    _run(conn, {"patch_id": patch_a, "book_id": book_id, "style": "watercolor"}, book_id=book_id, patch_id=patch_a)
+    _run(conn, {"patch_id": patch_b, "book_id": book_id, "style": "watercolor"}, book_id=book_id, patch_id=patch_b)
+
+    rows = conn.execute(
+        "SELECT patch_id, payload_json FROM job WHERE job_type='background_gen' ORDER BY id"
+    ).fetchall()
+    variations = {row["patch_id"]: json.loads(row["payload_json"])["variation"] for row in rows}
+    assert variations[patch_a]["style"] == "watercolor"
+    assert variations[patch_b]["style"] == "watercolor"
+    assert variations[patch_a]["seed"] != variations[patch_b]["seed"]
+
+
+def test_generate_backgrounds_endpoint_enqueues_only_missing_and_saves_style(conn, tmp_path, monkeypatch):
+    """Endpoint Phase 2: chỉ xếp hàng patch chưa có ảnh riêng, lưu style vào
+    overlay_config, và dedupe theo patch khi gọi lại."""
+    from fastapi.testclient import TestClient
+    from app.main import app
+    from app.deps import locked_conn
+
+    monkeypatch.setattr(settings, "data_root", str(tmp_path))
+    book_id = _seed_book(conn)
+    patch_a = _seed_patch(conn, book_id, 0)
+    patch_b = _seed_patch(conn, book_id, 1)
+    # patch_b đã có ảnh riêng (file tồn tại không quan trọng với only_missing).
+    repository.save_patch_image(conn, patch_b, str(tmp_path / "existing.jpg"))
+
+    # Đăng ký connection test vào app state để endpoint dùng chung DB.
+    app.state.conn = conn
+    import threading
+    app.state.db_lock = threading.Lock()
+    client = TestClient(app, raise_server_exceptions=False)
+
+    resp = client.post(
+        f"/books/{book_id}/patches/backgrounds/generate",
+        json={"style": "anime", "patch_ids": [patch_a, patch_b], "only_missing": True},
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["queued"] == 1 and body["targets"] == 1 and body["style"] == "anime"
+
+    jobs = conn.execute(
+        "SELECT payload_json FROM job WHERE job_type='background_gen'"
+    ).fetchall()
+    assert len(jobs) == 1
+    payload = json.loads(jobs[0]["payload_json"])
+    assert payload["style"] == "anime" and payload["patch_id"] == patch_a
+
+    book = repository.get_book(conn, book_id)
+    from app.image_overlay import parse_overlay_config
+    assert parse_overlay_config(book.overlay_config).get("ai_background_style") == "anime"
+
+    # Style không hợp lệ bị từ chối rõ ràng.
+    bad = client.post(
+        f"/books/{book_id}/patches/backgrounds/generate", json={"style": "nope"}
+    )
+    assert bad.status_code == 400
 
 
 def test_handle_fails_cleanly_when_the_fetch_never_succeeds(conn, monkeypatch):

@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Upload, X } from "lucide-react";
+import { Link } from "react-router-dom";
+import { Sparkles, Upload, X } from "lucide-react";
 import { api, post, postForm, postJson } from "@/api";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
@@ -25,6 +26,15 @@ const DEFAULT_PODCAST_COVER: PodcastCover = { enabled: false, focus_x: 50, focus
 
 /** Số dòng hiển thị mỗi đợt trong combobox background — tránh render/load ồ ạt. */
 const BG_PAGE_SIZE = 20;
+
+/** Phong cách ảnh nền AI (Pollinations) — khóa một style cho cả sách ở Phase 2. */
+const AI_BG_STYLES = [
+  { value: "realistic", label: "Hiện thực (cinematic)" },
+  { value: "anime", label: "Anime" },
+  { value: "watercolor", label: "Màu nước" },
+  { value: "oil_painting", label: "Sơn dầu" },
+  { value: "fantasy_art", label: "Fantasy art" },
+] as const;
 
 const emptyLayer = (): OverlayLayer => ({
   text: "Tập {episode}",
@@ -264,6 +274,10 @@ export function OverlayEditor({
   const [preview, setPreview] = useState("");
   const [coverPreview, setCoverPreview] = useState("");
   const [bgUploading, setBgUploading] = useState(false);
+  const [aiStyle, setAiStyle] = useState<string>("realistic");
+  const [aiOnlyMissing, setAiOnlyMissing] = useState(true);
+  const [aiGenerating, setAiGenerating] = useState(false);
+  const [aiResult, setAiResult] = useState<{ queued: number; skipped: number; targets: number } | null>(null);
   const bgInputRef = useRef<HTMLInputElement>(null);
   // Combobox background: tìm theo tên + giới hạn số dòng để nhẹ khi thư viện lớn.
   const [bgSearch, setBgSearch] = useState("");
@@ -342,6 +356,7 @@ export function OverlayEditor({
           };
         }
         setConfig(nextConfig);
+        if (value.ai_background_style) setAiStyle(value.ai_background_style);
         setBackground(
           value.backgrounds.find((item) => item.path === value.background_path && !item.is_video)
             || value.backgrounds.find((item) => !item.is_video)
@@ -488,6 +503,31 @@ export function OverlayEditor({
       onMessage(errorText(error));
     } finally {
       setBgUploading(false);
+    }
+  };
+
+  /** Tạo ảnh nền AI riêng từng tập (Pollinations miễn phí): enqueue job
+   * background_gen cho từng patch, style khóa theo sách. Ảnh xong tự được
+   * thumbnail dùng trước nền chung — xem tiến độ ở trang Queue. */
+  const generateAiBackgrounds = async () => {
+    if (aiGenerating) return;
+    setAiGenerating(true);
+    setAiResult(null);
+    try {
+      const result = await postJson<{ queued: number; skipped: number; targets: number; style: string | null }>(
+        `/books/${bookId}/patches/backgrounds/generate`,
+        { style: aiStyle, patch_ids: patchIds, only_missing: aiOnlyMissing }
+      );
+      setAiResult(result);
+      onMessage(
+        result.queued > 0
+          ? `Đã xếp hàng tạo ảnh nền riêng cho ${result.queued} patch (đang chạy nền có thể mất vài phút). Theo dõi tiến độ ở Hàng đợi; xong thì bấm "Tạo lại thumbnail" để áp dụng.`
+          : "Không có patch nào cần tạo ảnh nền (đã đủ ảnh riêng hoặc đang có job chạy)."
+      );
+    } catch (error) {
+      onMessage(errorText(error));
+    } finally {
+      setAiGenerating(false);
     }
   };
 
@@ -715,6 +755,52 @@ export function OverlayEditor({
                 <span className="text-[11px] text-muted-foreground">Đang dùng: {background.name}</span>
               )}
             </div>
+          </div>
+
+          {/* Option 3: ảnh nền AI riêng từng tập (Pollinations miễn phí) — chống Facebook lặp thumbnail */}
+          <div className="space-y-2 rounded-md border border-border p-3">
+            <div className="text-xs font-semibold">Option 3 — Ảnh nền AI riêng từng tập (miễn phí)</div>
+            <p className="text-[11px] leading-4 text-muted-foreground">
+              Sinh một ảnh nền khác nhau cho mỗi patch theo thể loại của sách — thumbnail các tập không còn lặp
+              nguyên một ảnh như nền chung. Ảnh tạo chạy nền qua Pollinations (có thể mất vài phút); lỗi mạng ở
+              một tập không chặn các tập khác. Xong xuôi bấm <strong>"Lưu & tạo lại thumbnail"</strong> để áp dụng.
+            </p>
+            <div className="flex flex-wrap items-center gap-2">
+              <select
+                className={selectClass}
+                value={aiStyle}
+                onChange={(event) => setAiStyle(event.target.value)}
+                aria-label="Phong cách ảnh nền AI"
+              >
+                {AI_BG_STYLES.map((item) => (
+                  <option key={item.value} value={item.value}>{item.label}</option>
+                ))}
+              </select>
+              <CheckField
+                label="Chỉ patch chưa có ảnh riêng"
+                checked={aiOnlyMissing}
+                onChange={setAiOnlyMissing}
+              />
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={aiGenerating || patchIds.length === 0}
+                onClick={() => void generateAiBackgrounds()}
+              >
+                <Sparkles className="h-3.5 w-3.5" />
+                {aiGenerating ? "Đang xếp hàng..." : `Tạo ảnh riêng cho ${patchIds.length} patch`}
+              </Button>
+              <Link to="/queue" className="text-xs text-primary hover:underline">
+                Xem tiến độ ở Hàng đợi →
+              </Link>
+            </div>
+            {aiResult && (
+              <p className="text-[11px] text-muted-foreground">
+                Đã xếp {aiResult.queued} job · bỏ qua {aiResult.skipped} (đã có ảnh hoặc đang chạy) trên{" "}
+                {aiResult.targets} patch đích.
+              </p>
+            )}
           </div>
         </CardContent>
       </Card>

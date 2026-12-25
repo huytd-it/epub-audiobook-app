@@ -1030,6 +1030,32 @@ def _migrate(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE patch ADD COLUMN image_path TEXT")
     if "image_type" not in patch_existing:
         conn.execute("ALTER TABLE patch ADD COLUMN image_type TEXT NOT NULL DEFAULT 'static'")
+    # Thumbnail từ MediaVault: ảnh nền riêng cho thumbnail (không phải nền video) và
+    # thumbnail đã đẩy lên YouTube lần cuối (để biết tập đã đăng nào cần cập nhật).
+    if "thumbnail_image_path" not in patch_existing:
+        conn.execute("ALTER TABLE patch ADD COLUMN thumbnail_image_path TEXT")
+    if "thumbnail_pushed_path" not in patch_existing:
+        conn.execute("ALTER TABLE patch ADD COLUMN thumbnail_pushed_path TEXT")
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS thumb_pool_image (
+               id INTEGER PRIMARY KEY AUTOINCREMENT,
+               book_id INTEGER NOT NULL REFERENCES book(id) ON DELETE CASCADE,
+               path TEXT NOT NULL UNIQUE,
+               run_id TEXT NOT NULL,
+               source_asset_id INTEGER,
+               source_post_id INTEGER,
+               source_key TEXT NOT NULL DEFAULT '',
+               source_title TEXT NOT NULL DEFAULT '',
+               source_author TEXT NOT NULL DEFAULT '',
+               frame_no INTEGER NOT NULL DEFAULT 0,
+               width INTEGER NOT NULL DEFAULT 0,
+               height INTEGER NOT NULL DEFAULT 0,
+               dhash TEXT NOT NULL DEFAULT '',
+               patch_id INTEGER,
+               created_at TEXT NOT NULL
+           )"""
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_thumb_pool_book ON thumb_pool_image(book_id)")
     if "name" not in patch_existing:
         conn.execute("ALTER TABLE patch ADD COLUMN name TEXT")
     # Khoảng số chương của patch — nguồn để căn lại chỉ số sau khi re-import EPUB.

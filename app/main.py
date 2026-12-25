@@ -14,8 +14,8 @@ from fastapi.staticfiles import StaticFiles
 
 from app import db, egress, repository
 from app.config import settings
-from app.routes import (ai, background_videos, book_text, books, chapter_audio, database_io, downloads, drive, effects, gameplay, intro, kaggle, local_bridge, logs, media_browser, music, platform,
-    network, patches, photos, production_settings, queue, socials, text_studio, tts_models, ui_api, validation, video, video_api, voices, youtube)
+from app.routes import (ai, background_videos, book_text, books, chapter_audio, database_io, downloads, drive, effects, fonts, gameplay, intro, kaggle, local_bridge, logs, media_browser, music, platform,
+    network, patches, photos, production_settings, queue, socials, text_studio, tts_models, ui_api, validation, vault_thumbs, video, video_api, voices, youtube)
 import asyncio
 
 from app.jobqueue import joblog, store
@@ -153,6 +153,7 @@ async def live():
 
 
 app.include_router(ai.router)
+app.include_router(fonts.router)
 app.include_router(books.router)
 app.include_router(book_text.router)
 app.include_router(patches.router)
@@ -183,6 +184,7 @@ app.include_router(socials.router)
 app.include_router(network.router)
 app.include_router(background_videos.router)
 app.include_router(platform.router)
+app.include_router(vault_thumbs.router)
 
 
 SPA_DIR = Path("app/spa_dist")

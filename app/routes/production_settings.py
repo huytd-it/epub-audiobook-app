@@ -39,8 +39,11 @@ def invalidate_branding_artifacts(conn, book_id: int) -> list[int]:
     purged_patch_ids = []
     for patch in repository.list_patches(conn, book_id):
         overlay_path = image_overlay.get_patch_overlay_path(book_id, patch.patch_index)
+        vault_removed = image_overlay.remove_stale_vault_thumbnails(book_id, patch.patch_index)
         if overlay_path.exists():
             overlay_path.unlink()
+            purged_patch_ids.append(patch.id)
+        elif vault_removed:
             purged_patch_ids.append(patch.id)
     cover_path = image_overlay.get_podcast_cover_path(book_id)
     if cover_path.exists():

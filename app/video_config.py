@@ -62,7 +62,85 @@ VIDEO_DEFAULTS = {
     "subtitle_background_padding": 16,
     # Tự động thêm text overlay tên giọng đọc + TTS model dưới mỗi khung hình.
     "narrator_credit_enabled": False,
+    # Thumbnail của patch làm nền tĩnh, ảnh/video nền đặt lên trên như một tấm
+    # card nghiêng. Góc nghiêng + chiều rộng ngẫu nhiên theo từng patch (cố định
+    # suốt một video), chiều rộng nằm trong khoảng min-max (% chiều rộng khung).
+    "background_card_enabled": True,
+    "background_card_width_min": 70,
+    "background_card_width_max": 80,
+    # Các lớp chữ đè lên toàn bộ video (xem VIDEO_TEXT_OVERLAY_DEFAULTS).
+    "video_text_overlays": [],
 }
+
+BACKGROUND_CARD_WIDTH_RANGE = (30, 100)
+
+VIDEO_TEXT_OVERLAY_MAX = 6
+# Một lớp chữ trên video. x/y là vị trí (%) của điểm neo trong khung hình; điểm
+# neo là tâm chữ theo chiều dọc và mép trái/giữa/phải theo align. Text hỗ trợ
+# placeholder giống thumbnail: {book_title} {patch_name} {episode} {chapter}...
+VIDEO_TEXT_OVERLAY_DEFAULTS = {
+    "enabled": True,
+    "text": "{book_title}",
+    "font_path": "",
+    "font_size": 48,
+    "color": "#ffffff",
+    "opacity": 100,
+    "x": 50,
+    "y": 8,
+    "align": "center",
+    "max_width": 80,
+    "stroke_width": 2,
+    "stroke_color": "#000000",
+    "box_enabled": False,
+    "box_color": "#000000",
+    "box_opacity": 50,
+    "box_padding": 16,
+}
+_TEXT_ALIGNS = {"left", "center", "right"}
+_HEX_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+
+
+def _number_in(value, low: float, high: float, field: str, *, integer: bool = True):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not low <= value <= high:
+        raise ValueError(f"{field} must be {low:g}-{high:g}")
+    return int(round(value)) if integer else float(value)
+
+
+def validate_text_overlays(value) -> list[dict]:
+    """Chuẩn hoá danh sách lớp chữ video: bổ sung mặc định, chặn giá trị lạ."""
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise ValueError("video_text_overlays must be a list")
+    if len(value) > VIDEO_TEXT_OVERLAY_MAX:
+        raise ValueError(f"at most {VIDEO_TEXT_OVERLAY_MAX} video text overlays")
+    layers = []
+    for raw in value:
+        if not isinstance(raw, dict):
+            raise ValueError("video text overlay must be an object")
+        layer = {**VIDEO_TEXT_OVERLAY_DEFAULTS,
+                 **{k: v for k, v in raw.items() if k in VIDEO_TEXT_OVERLAY_DEFAULTS}}
+        if not isinstance(layer["enabled"], bool) or not isinstance(layer["box_enabled"], bool):
+            raise ValueError("video text overlay flags must be boolean")
+        if not isinstance(layer["text"], str) or len(layer["text"]) > 300:
+            raise ValueError("video text overlay text must be at most 300 characters")
+        if not isinstance(layer["font_path"], str) or len(layer["font_path"]) > 500:
+            raise ValueError("invalid video text overlay font")
+        layer["font_size"] = _number_in(layer["font_size"], 12, 240, "font_size")
+        layer["opacity"] = _number_in(layer["opacity"], 0, 100, "opacity")
+        layer["x"] = _number_in(layer["x"], 0, 100, "x", integer=False)
+        layer["y"] = _number_in(layer["y"], 0, 100, "y", integer=False)
+        layer["max_width"] = _number_in(layer["max_width"], 10, 100, "max_width")
+        layer["stroke_width"] = _number_in(layer["stroke_width"], 0, 12, "stroke_width")
+        layer["box_opacity"] = _number_in(layer["box_opacity"], 0, 100, "box_opacity")
+        layer["box_padding"] = _number_in(layer["box_padding"], 0, 80, "box_padding")
+        if layer["align"] not in _TEXT_ALIGNS:
+            raise ValueError("invalid video text overlay align")
+        for field in ("color", "stroke_color", "box_color"):
+            if not isinstance(layer[field], str) or not _HEX_RE.match(layer[field]):
+                raise ValueError(f"invalid video text overlay {field}")
+        layers.append(layer)
+    return layers
 
 _LEGACY_MUSIC_KEYS = ("music_gap_only", "music_gap_min_ms", "music_gap_fade_ms")
 _RESOLUTIONS = {"1920x1080", "1280x720", "854x480", "1080x1920", "1080x1080"}
@@ -207,6 +285,15 @@ def validate_video_config(config: dict | None) -> dict:
         raise ValueError("waveform opacity must be 0.1-1")
     if not isinstance(result["waveform_background_opacity"], (int, float)) or not 0 <= result["waveform_background_opacity"] <= 1:
         raise ValueError("waveform background opacity must be 0-1")
+    if not isinstance(result["background_card_enabled"], bool):
+        raise ValueError("background_card_enabled must be boolean")
+    low, high = BACKGROUND_CARD_WIDTH_RANGE
+    card_min = _number_in(result["background_card_width_min"], low, high, "background_card_width_min")
+    card_max = _number_in(result["background_card_width_max"], low, high, "background_card_width_max")
+    if card_min > card_max:
+        raise ValueError("background card min width must not exceed max width")
+    result["background_card_width_min"], result["background_card_width_max"] = card_min, card_max
+    result["video_text_overlays"] = validate_text_overlays(result["video_text_overlays"])
     return result
 
 

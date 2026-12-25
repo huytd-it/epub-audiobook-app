@@ -44,6 +44,7 @@ import {
 import { SectionHead, Field, checkboxClass, fieldClass, selectClass } from "./parts";
 import { patchMediaDir } from "./paths";
 import { PatchIssuesDialog } from "./PatchIssuesDialog";
+import { PatchThumbnail, PatchThumbnailDialog, useThumbnailVersions } from "./PatchThumbnail";
 
 type StatusFilter = "all" | "unqueued" | "processing" | "done" | "failed";
 type PresenceFilter = "all" | "yes" | "no";
@@ -105,6 +106,8 @@ type RowProps = {
   onUploadVideo: (patch: Patch) => void;
   onRetryPublish: (patch: Patch) => void;
   onRepublish: (patch: Patch) => void;
+  onPreviewThumbnail: (patch: Patch) => void;
+  thumbnailVersion?: number;
 };
 
 /** Memo hoá theo từng dòng: nhịp polling chỉ vẽ lại patch thực sự đổi. */
@@ -125,6 +128,8 @@ const PatchRow = React.memo(function PatchRow({
   onUploadVideo,
   onRetryPublish,
   onRepublish,
+  onPreviewThumbnail,
+  thumbnailVersion,
 }: RowProps) {
   const percent = patch.chunk_count ? (patch.next_chunk_index * 100) / patch.chunk_count : 0;
   const rangeBad = rangeReport && rangeReport.severity !== "ok";
@@ -177,6 +182,18 @@ const PatchRow = React.memo(function PatchRow({
 
       <TableCell className="w-[50px] min-w-[50px] px-2 py-2.5 text-center font-mono text-xs text-muted-foreground">
         {patch.patch_index + 1}
+      </TableCell>
+
+      <TableCell className="w-28 px-2 py-2.5">
+        <PatchThumbnail
+          bookId={patch.book_id}
+          patchId={patch.id}
+          label={patchLabel}
+          hasPatchImage={Boolean(patch.image_path)}
+          thumbnailReady={pipeline?.thumbnail_status === "done"}
+          version={thumbnailVersion}
+          onPreview={() => onPreviewThumbnail(patch)}
+        />
       </TableCell>
 
       <TableCell className="min-w-56 py-2.5">
@@ -574,6 +591,14 @@ export function PatchesPanel({
     setMediaOpen(true);
   }, []);
 
+  const [thumbnailPatch, setThumbnailPatch] = useState<Patch>();
+  const [thumbnailOpen, setThumbnailOpen] = useState(false);
+  const { versions: thumbnailVersions, bump: bumpThumbnail } = useThumbnailVersions();
+  const openThumbnail = useCallback((patch: Patch) => {
+    setThumbnailPatch(patch);
+    setThumbnailOpen(true);
+  }, []);
+
   const visible = useMemo(() => {
     const needle = query.trim().toLocaleLowerCase("vi-VN").replace(/^#/, "");
     return patches.filter((patch) => {
@@ -861,6 +886,7 @@ export function PatchesPanel({
                   <TableHead className="w-[50px] min-w-[50px] px-2 text-center" title="Thứ tự">
                     STT
                   </TableHead>
+                  <TableHead className="w-28 px-2">Thumbnail</TableHead>
                   <TableHead>Patch</TableHead>
                   <TableHead>Tiến độ</TableHead>
                   <TableHead>Pipeline</TableHead>
@@ -888,6 +914,8 @@ export function PatchesPanel({
                     onUploadVideo={uploadVideo}
                     onRetryPublish={retryPublish}
                     onRepublish={(patch) => setRepublishPatch(patch)}
+                    onPreviewThumbnail={openThumbnail}
+                    thumbnailVersion={thumbnailVersions[patch.id]}
                   />
                 ))}
               </TableBody>
@@ -911,6 +939,15 @@ export function PatchesPanel({
         open={issuesOpen}
         onOpenChange={setIssuesOpen}
         onMessage={onMessage}
+      />
+
+      <PatchThumbnailDialog
+        bookId={bookId}
+        patch={thumbnailPatch}
+        open={thumbnailOpen}
+        onOpenChange={setThumbnailOpen}
+        onMessage={onMessage}
+        onRegenerated={bumpThumbnail}
       />
 
       <Dialog open={mediaOpen} onOpenChange={setMediaOpen}>

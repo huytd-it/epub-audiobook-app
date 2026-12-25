@@ -128,6 +128,10 @@ class Patch:
     # Số chương/patch mong muốn khi tạo patch này (cho phép các khoảng custom
     # như 10 chương/patch rồi 50 chương/patch). NULL = dùng book.patch_size.
     patch_size: int | None = None
+    # Ảnh nền thumbnail lấy từ MediaVault (chỉ thumbnail, không đổi nền video) và
+    # file thumbnail đã đẩy lên YouTube gần nhất cho tập đã đăng.
+    thumbnail_image_path: str | None = None
+    thumbnail_pushed_path: str | None = None
 
 
 @dataclass

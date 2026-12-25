@@ -23,6 +23,7 @@ import {
 import { CheckField, Field, TabBar, TtsOptionsFields, fieldClass, selectClass } from "@/pages/book-detail/parts";
 import { BackgroundPicker } from "@/pages/book-detail/BackgroundPicker";
 import { SubtitleFields } from "@/pages/book-detail/SubtitleFields";
+import { BackgroundCardFields, VideoTextOverlayFields } from "@/pages/book-detail/VideoLayoutFields";
 import { BulkApplyDialog } from "@/pages/production/BulkApplyDialog";
 import { MusicPlacementFields } from "@/pages/book-detail/MusicMixFields";
 import { YouTubeConfigFields } from "@/pages/book-detail/YouTubeFields";
@@ -906,6 +907,10 @@ export function ProductionSettingsPage() {
                   label="Hiện tên giọng đọc + TTS model"
                 />
               </div>
+
+              {video.background_type !== "gameplay" && <BackgroundCardFields config={video} onChange={setVideo} />}
+
+              <VideoTextOverlayFields value={video.video_text_overlays} onChange={(layers) => setVideo({ video_text_overlays: layers })} />
 
               <section className="space-y-3 rounded-md border border-border p-3">
                 <div className="flex items-start justify-between gap-3">

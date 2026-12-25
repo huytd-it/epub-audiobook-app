@@ -36,6 +36,7 @@ const SECTION_DEFS: Partial<Record<ProductionGroup, { label: string; match: (key
   video: [
     { label: "Phụ đề (font, cỡ chữ, màu, nền, padding…)", match: (k) => k.startsWith("subtitle_") },
     { label: "Waveform", match: (k) => k.startsWith("waveform_") },
+    { label: "Chữ trên video (text overlay)", match: (k) => k === "video_text_overlays" },
     {
       label: "Khung hình & mã hoá (độ phân giải, FPS, codec, chất lượng…)",
       match: (k) => ["resolution", "fps", "fit_mode", "codec", "audio_bitrate", "quality", "concurrency"].includes(k),

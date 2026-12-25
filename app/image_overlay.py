@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from pathlib import Path
 from typing import Any
 
@@ -114,7 +115,9 @@ DEFAULT_OVERLAY_CONFIG: dict[str, Any] = {
 }
 
 # Khoá cấu hình chỉ có ở cấp sách, không nhân bản xuống từng text layer.
-_BOOK_LEVEL_KEYS = ("overlays", "podcast_cover")
+# "ai_background_style": phong cách ảnh nền AI đã khóa cho cả sách (Phase 2
+# thumbnail chống lặp) — xem app/background_gen.STYLES.
+_BOOK_LEVEL_KEYS = ("overlays", "podcast_cover", "ai_background_style")
 
 DEFAULT_PODCAST_COVER: dict[str, Any] = DEFAULT_OVERLAY_CONFIG["podcast_cover"]
 
@@ -154,6 +157,11 @@ def parse_overlay_config(raw: str | None) -> dict[str, Any]:
             {key: value for key, value in merged.items() if key not in _BOOK_LEVEL_KEYS}
         ]
     merged["podcast_cover"] = parse_podcast_cover(merged)
+    style = merged.get("ai_background_style")
+    if not isinstance(style, str) or not style:
+        merged.pop("ai_background_style", None)
+    else:
+        merged["ai_background_style"] = style
     return merged
 
 
@@ -182,11 +190,12 @@ def list_overlay_fonts() -> list[dict[str, str]]:
     """Return local fonts that load correctly and include Vietnamese glyphs."""
     seen: set[str] = set()
     fonts: list[dict[str, str]] = []
-    bundled_dir = Path(__file__).parent.parent / "frontend" / "public" / "fonts"
-    bundled = sorted(
-        path for pattern in ("*.ttf", "*.otf", "*.ttc")
-        for path in bundled_dir.glob(pattern)
-    )
+    from app import font_catalog
+
+    catalog = font_catalog.bundled_fonts()
+    # Font Google bundle: nhãn "Family Style" đọc từ name table thay vì tên file.
+    labels = {font["file"].lower(): font["name"] for font in catalog}
+    bundled = [Path(font["path"]) for font in catalog]
     candidates = (
         ([Path(settings.default_font_path)] if settings.default_font_path else [])
         + bundled
@@ -200,7 +209,8 @@ def list_overlay_fonts() -> list[dict[str, str]]:
         if key in seen or not path.is_file() or not _try_load_font(str(path), 32):
             continue
         seen.add(key)
-        fonts.append({"name": _FONT_DISPLAY_NAMES.get(path.name.lower(), path.stem), "path": str(path)})
+        name = _FONT_DISPLAY_NAMES.get(path.name.lower()) or labels.get(path.name.lower(), path.stem)
+        fonts.append({"name": name, "path": str(path)})
     return fonts
 
 
@@ -222,9 +232,19 @@ def get_patch_overlay_path(book_id: int, patch_index: int) -> Path:
     )
 
 
-def _resolve_background(book: Book, background_path: str | None = None) -> Path | None:
+def _resolve_background(
+    book: Book, background_path: str | None = None, patch: Patch | None = None
+) -> Path | None:
+    """Thứ tự ưu tiên nền: đường dẫn tường minh > ảnh riêng của patch >
+    nền chung của sách > ảnh mặc định toàn cục.
+
+    ``patch`` chỉ truyền khi ngữ cảnh có patch cụ thể (compose/ensure);
+    các chỗ không có patch (kiểm tra tồn tại nền chung) giữ nguyên hành vi cũ.
+    """
     if background_path and Path(background_path).exists():
         return Path(background_path)
+    if patch is not None and getattr(patch, "image_path", None) and Path(patch.image_path).exists():
+        return Path(patch.image_path)
     if book.background_image_path and Path(book.background_image_path).exists():
         return Path(book.background_image_path)
     default = Path(settings.default_background_image)
@@ -824,7 +844,7 @@ def compose_patch_overlay(
     show the exact same artwork.  ``branding`` is the resolved branding config;
     when provided and enabled, watermark/logo are applied after text layers.
     """
-    bg = _resolve_background(book, background_path)
+    bg = _resolve_background(book, background_path, patch)
     if bg is None:
         raise ValueError(f"no background image available for book {book.id}")
 
@@ -1076,11 +1096,93 @@ def load_branding_motion(overlay_path: str) -> dict | None:
     return motion
 
 
+def _expand_video_text(template: str, book: Book | None, patch: Patch | None) -> str:
+    """Placeholder giống thumbnail; video toàn sách (không có patch) chỉ còn
+    {book_title}, placeholder theo patch bị bỏ trống thay vì in nguyên ngoặc."""
+    if book is not None and patch is not None:
+        return expand_overlay_text(template, book, patch)
+    text = template.replace("{book_title}", getattr(book, "title", "") or "")
+    return re.sub(r"\{(patch_name|patch_index|episode|chapter|chapter_start|chapter_end)\}", "", text)
+
+
+def render_video_text_overlays(resolution: tuple[int, int], layers: list[dict] | None,
+                               book: Book | None = None, patch: Patch | None = None,
+                               ) -> "Image.Image | None":
+    """Vẽ các lớp chữ video (video_config['video_text_overlays']) lên ảnh RGBA
+    trong suốt đúng kích thước khung hình; None khi không có lớp nào để vẽ.
+
+    Cỡ chữ, viền, padding cấu hình theo khung 1080p và co giãn theo cạnh ngắn
+    của khung, nên cùng cấu hình trông như nhau ở 720p, 1080p hay 9:16."""
+    active = [layer for layer in layers or [] if layer.get("enabled", True)]
+    if not active:
+        return None
+    from PIL import Image, ImageDraw
+
+    width, height = resolution
+    unit = min(width, height) / 1080
+    canvas = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    drew = False
+    for layer in active:
+        text = _expand_video_text(str(layer.get("text") or ""), book, patch).strip()
+        if not text:
+            continue
+        font_size = max(8, round(int(layer.get("font_size", 48)) * unit))
+        font = _load_font(layer.get("font_path") or None, font_size)
+        stroke = round(int(layer.get("stroke_width", 0)) * unit)
+        pad = round(int(layer.get("box_padding", 16)) * unit) if layer.get("box_enabled") else 0
+        max_w = max(1, width * int(layer.get("max_width", 80)) / 100 - 2 * pad - 2 * stroke)
+
+        layer_img = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(layer_img)
+        lines = [wrapped for paragraph in text.split("\n")
+                 for wrapped in _wrap_lines(draw, paragraph, font, int(max_w))]
+        spacing = round(font_size * 0.25)
+        widths = [draw.textlength(line, font=font) for line in lines]
+        ascent, descent = font.getmetrics()
+        line_h = ascent + descent
+        block_w = max(widths) + 2 * stroke
+        block_h = line_h * len(lines) + spacing * (len(lines) - 1) + 2 * stroke
+
+        align = layer.get("align", "center")
+        ax, ay = width * float(layer.get("x", 50)) / 100, height * float(layer.get("y", 50)) / 100
+        left = {"left": ax, "right": ax - block_w}.get(align, ax - block_w / 2)
+        top = ay - block_h / 2
+        # Giữ cả khối (kể cả khung nền) trong khung hình.
+        left = min(max(left, pad), width - pad - block_w)
+        top = min(max(top, pad), height - pad - block_h)
+
+        if layer.get("box_enabled"):
+            box = (*_hex_to_rgb(layer.get("box_color", "#000000")),
+                   round(255 * int(layer.get("box_opacity", 50)) / 100))
+            draw.rounded_rectangle(
+                (left - pad, top - pad, left + block_w + pad, top + block_h + pad),
+                radius=round(pad * 0.6), fill=box)
+        color = _hex_to_rgb(layer.get("color", "#FFFFFF"))
+        stroke_color = _hex_to_rgb(layer.get("stroke_color", "#000000"))
+        y = top + stroke
+        for line, line_w in zip(lines, widths):
+            x = {"left": left + stroke, "right": left + block_w - stroke - line_w}.get(
+                align, left + (block_w - line_w) / 2)
+            draw.text((x, y), line, font=font, fill=(*color, 255),
+                      stroke_width=stroke, stroke_fill=(*stroke_color, 255))
+            y += line_h + spacing
+
+        opacity = max(0, min(100, int(layer.get("opacity", 100)))) / 100
+        if opacity < 1:
+            alpha = layer_img.getchannel("A").point(lambda p: round(p * opacity))
+            layer_img.putalpha(alpha)
+        canvas = Image.alpha_composite(canvas, layer_img)
+        drew = True
+    return canvas if drew else None
+
+
 def save_video_branding(resolution: tuple[int, int], branding: dict | None,
-                        out_path: str | Path) -> str | None:
+                        out_path: str | Path, *, text_overlays: list[dict] | None = None,
+                        book: Book | None = None, patch: Patch | None = None) -> str | None:
     """Write the video branding layers next to ``out_path`` and return its path.
 
-    ``out_path`` gets the static layer (frame + logo + a static watermark). A
+    ``out_path`` gets the static layer (video text overlays, then frame + logo +
+    a static watermark on top). A
     moving watermark is written as its own sprite plus a ``.motion.json``
     sidecar that video_gen animates over the whole video. Stale sidecars from
     an earlier render are removed. None when there is nothing to draw.
@@ -1090,13 +1192,17 @@ def save_video_branding(resolution: tuple[int, int], branding: dict | None,
     sprite_path = out.with_suffix(".watermark.png")
     sidecar.unlink(missing_ok=True)
     sprite_path.unlink(missing_ok=True)
+    text_layer = render_video_text_overlays(resolution, text_overlays, book, patch)
     if not branding or not (branding.get("targets") or {}).get("video", True):
-        return None
+        branding = None
 
-    watermark = branding.get("watermark") or {}
+    watermark = (branding or {}).get("watermark") or {}
     motion = _watermark_motion(watermark)
-    sprite = render_watermark_sprite(watermark) if motion != "static" else None
-    static = render_branding_overlay(resolution, branding, target="video")
+    sprite = render_watermark_sprite(watermark) if branding and motion != "static" else None
+    static = render_branding_overlay(resolution, branding, target="video") if branding else None
+    if text_layer is not None:
+        from PIL import Image
+        static = Image.alpha_composite(text_layer, static) if static is not None else text_layer
     if static is None and sprite is None:
         return None
 
@@ -1139,10 +1245,18 @@ def ensure_podcast_cover(book: Book, patch: Patch, *, force: bool = False,
         return None
 
 
-def needs_rerender(book: Book, patch: Patch, out_path: Path) -> bool:
+def needs_rerender(book: Book, patch: Patch, out_path: Path,
+                   background_path: str | None = None) -> bool:
+    """True khi thumbnail chưa tồn tại hoặc nền đang dùng mới hơn thumbnail.
+
+    ``background_path`` là file nền call sites truyền vào (ưu tiên tuyệt đối);
+    không truyền thì xét đúng thứ tự resolve của ``compose_patch_overlay``:
+    ảnh riêng của patch, rồi nền chung của sách, rồi ảnh mặc định. Trước đây
+    hàm bỏ qua ``patch.image_path``, khiến bước so mtime kiểm tra sai file.
+    """
     if not out_path.exists():
         return True
-    bg = _resolve_background(book)
+    bg = _resolve_background(book, background_path, patch)
     if bg is None:
         return False
     try:
@@ -1172,13 +1286,85 @@ def ensure_patch_overlay(
     if extra_overlays:
         cfg["overlays"] = [*(cfg.get("overlays") or []), *extra_overlays]
         force = True
-    if _resolve_background(book, background_path) is None:
+    if _resolve_background(book, background_path, patch) is None:
         return None
     output = Path(out_path) if out_path else get_patch_overlay_path(book.id, patch.patch_index)
-    if force or background_path or needs_rerender(book, patch, output):
+    if force or needs_rerender(book, patch, output, background_path):
         try:
             render_patch_overlay(book, patch, cfg, str(output), background_path, branding=branding)
         except Exception as exc:
             logger.error("image_overlay: failed to render overlay for patch %s: %s", patch.id, exc)
             return None
     return str(output)
+
+
+# --------------------------------------------------------- thumbnail từ MediaVault
+#
+# Ảnh lấy từ MediaVault (patch.thumbnail_image_path) CHỈ dùng cho thumbnail YouTube.
+# Nó được vẽ ra một file riêng, không đụng tới file overlay chung mà bước dựng video
+# dùng làm ảnh nền; tập 1 (patch_index 0) luôn giữ thumbnail chính của sách.
+
+def vault_thumbnail_source(patch: Patch) -> Path | None:
+    """Ảnh nền thumbnail lấy từ Vault của patch, nếu có và dùng được."""
+    path = getattr(patch, "thumbnail_image_path", None)
+    if not path or int(getattr(patch, "patch_index", 0) or 0) <= 0:
+        return None
+    source = Path(path)
+    return source if source.is_file() else None
+
+
+def vault_thumbnail_dir(book_id: int) -> Path:
+    return Path(settings.data_root) / "books" / str(book_id) / "thumbnails"
+
+
+def is_vault_thumbnail(path: str | Path | None) -> bool:
+    """File thumbnail vẽ từ ảnh Vault (không được dùng làm hình trong video)."""
+    if not path:
+        return False
+    file = Path(path)
+    return file.parent.name == "thumbnails" and file.name.startswith("vault_")
+
+
+def get_patch_vault_thumbnail_path(book_id: int, patch_index: int, source: Path) -> Path:
+    """Tên file mang dấu của ảnh nguồn: đổi ảnh là ra file mới, không cần so mtime."""
+    import hashlib
+
+    try:
+        stamp = source.stat().st_mtime_ns
+    except OSError:
+        stamp = 0
+    digest = hashlib.sha1(f"{source}|{stamp}".encode("utf-8")).hexdigest()[:10]
+    return vault_thumbnail_dir(book_id) / f"vault_{patch_index + 1:04d}_{digest}.png"
+
+
+def remove_stale_vault_thumbnails(book_id: int, patch_index: int, keep: str | None = None) -> int:
+    """Xoá các bản thumbnail Vault cũ của một tập (giữ ``keep``)."""
+    removed = 0
+    folder = vault_thumbnail_dir(book_id)
+    if not folder.is_dir():
+        return 0
+    keep_path = Path(keep).resolve() if keep else None
+    for file in folder.glob(f"vault_{patch_index + 1:04d}_*.png"):
+        if keep_path is not None and file.resolve() == keep_path:
+            continue
+        try:
+            file.unlink()
+            removed += 1
+        except OSError:
+            pass
+    return removed
+
+
+def ensure_patch_thumbnail(
+    book: Book, patch: Patch, font_path: str | None = None, *,
+    branding: dict | None = None, force: bool = False,
+) -> str | None:
+    """Thumbnail YouTube của một tập: ảnh Vault nếu có, nếu không thì overlay chung."""
+    source = vault_thumbnail_source(patch)
+    if source is None:
+        return ensure_patch_overlay(book, patch, font_path, branding=branding, force=force)
+    output = get_patch_vault_thumbnail_path(book.id, patch.patch_index, source)
+    return ensure_patch_overlay(
+        book, patch, font_path, background_path=str(source), out_path=str(output),
+        force=force, branding=branding,
+    )

@@ -43,6 +43,7 @@ import { ChaptersPanel } from "./book-detail/ChaptersPanel";
 import { ChapterDialog, ChapterTab } from "./book-detail/ChapterDialog";
 import { ConfigDialog, DeletePatchDialog, PatchPreviewDialog, TitleNormalizeDialog } from "./book-detail/dialogs";
 import { OverlayEditor } from "./book-detail/OverlayEditor";
+import { VaultThumbsPanel } from "./book-detail/VaultThumbsPanel";
 import { AiPanel } from "./book-detail/AiPanel";
 import { ChunkFolderUploadDialog } from "./book-detail/ChunkFolderUploadDialog";
 
@@ -1228,7 +1229,10 @@ export function BookDetail() {
       )}
 
       {tab === "thumbnail" && (
-        <OverlayEditor bookId={bookId} bookTitle={data.book.title} patchIds={patchIds} onMessage={showToast} onSaved={refresh} />
+        <div className="space-y-4">
+          <VaultThumbsPanel bookId={bookId} onMessage={showToast} />
+          <OverlayEditor bookId={bookId} bookTitle={data.book.title} patchIds={patchIds} onMessage={showToast} onSaved={refresh} />
+        </div>
       )}
 
       {tab === "ai" && (

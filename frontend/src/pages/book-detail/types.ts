@@ -210,6 +210,35 @@ export type VideoConfig = {
   subtitle_background_padding: number;
   /** Tự động thêm text overlay tên giọng đọc + TTS model dưới mỗi khung hình video. */
   narrator_credit_enabled: boolean;
+  /** Thumbnail làm nền, ảnh/video nền đặt lên trên thành card nghiêng (ngẫu nhiên theo patch). */
+  background_card_enabled?: boolean;
+  /** Chiều rộng card tối thiểu / tối đa, % chiều rộng khung hình (30-100). */
+  background_card_width_min?: number;
+  background_card_width_max?: number;
+  /** Các lớp chữ đè lên toàn bộ video. */
+  video_text_overlays?: VideoTextOverlay[];
+};
+
+/** Một lớp chữ trên video; kích thước theo khung 1080p, tự co giãn theo độ phân giải. */
+export type VideoTextOverlay = {
+  enabled: boolean;
+  text: string;
+  font_path: string;
+  font_size: number;
+  color: string;
+  opacity: number;
+  /** Vị trí điểm neo, % khung hình. */
+  x: number;
+  y: number;
+  align: "left" | "center" | "right";
+  /** Chiều rộng tối đa trước khi xuống dòng, % khung hình. */
+  max_width: number;
+  stroke_width: number;
+  stroke_color: string;
+  box_enabled: boolean;
+  box_color: string;
+  box_opacity: number;
+  box_padding: number;
 };
 
 /** Khối nội dung mở rộng nối vào cuối description (bản quyền, miễn trừ AI,
@@ -474,6 +503,8 @@ export type OverlayConfigResponse = {
   fonts: FontDetail[];
   backgrounds: BackgroundItem[];
   background_path?: string | null;
+  /** Phong cách ảnh nền AI đã khóa theo sách (Phase 2), null khi chưa chọn. */
+  ai_background_style?: string | null;
   placeholders: { key: string; label: string }[];
 };
 

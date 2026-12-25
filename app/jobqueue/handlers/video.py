@@ -101,7 +101,8 @@ def _render(ctx, book_job_id: int, book_id: int) -> str:
     # Transparent branding layers (plus a moving-watermark sidecar) for FFmpeg.
     w, h = (book.video_resolution or "1920x1080").split("x")
     branding_overlay_path = save_video_branding(
-        (int(w), int(h)), branding, book_dir / ".branding" / f"branding_book_{book_job_id}.png")
+        (int(w), int(h)), branding, book_dir / ".branding" / f"branding_book_{book_job_id}.png",
+        text_overlays=video_config.get("video_text_overlays"), book=book)
 
     def _on_progress(event: str, fields: dict) -> None:
         nonlocal completed_work

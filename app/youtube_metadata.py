@@ -9,6 +9,8 @@ import string
 
 import soundfile as sf
 
+from app.audio_info import WAV_FRAME_CAP, audio_info
+
 DEFAULT_TITLE_TEMPLATE = "{book_title} - PHẦN {episode_number} | {genre_tags}"
 # Older builds shipped (and saved into book configs) the chapter-heavy default;
 # treat them as the current default so saved books pick up the new title.
@@ -110,7 +112,7 @@ def load_timeline(audio_path) -> dict | None:
     """Load a version-1 timeline whose exact frame metadata matches its WAV."""
     # audio_path có thể là đường dẫn cũ tương đối/cũ tuyệt đối — thử resolver nếu đọc trực tiếp thất bại
     try:
-        info = sf.info(str(audio_path))
+        info = audio_info(audio_path)
         timeline = json.loads(Path(audio_path).with_suffix(".timeline.json").read_text(encoding="utf-8"))
     except (OSError, ValueError, UnicodeDecodeError, json.JSONDecodeError, sf.SoundFileError):
         # Thử resolve qua patch (nếu caller đã truyền qua patch): fallback đọc file thật
@@ -121,13 +123,23 @@ def load_timeline(audio_path) -> dict | None:
             raw = str(audio_path or "")
             if raw and not Path(raw).is_absolute():
                 alt = Path(_settings.data_root).parent / raw
-                info = sf.info(str(alt))
+                info = audio_info(alt)
                 timeline = json.loads(Path(str(alt)).with_suffix(".timeline.json").read_text(encoding="utf-8"))
             else:
                 return None
         except (OSError, ValueError, UnicodeDecodeError, json.JSONDecodeError, sf.SoundFileError):
             return None
-    return validate_timeline(timeline, info.samplerate, info.frames)
+    return validate_timeline(repair_capped_timeline(timeline, info.frames), info.samplerate, info.frames)
+
+
+def repair_capped_timeline(timeline, frames: int):
+    """Timeline ghi cạnh một WAV > 4 GiB trước khi có app.audio_info mang
+    total_frames = 2**31-1 (số frame sf.info kẹp lại). Các mốc chương vẫn đúng vì
+    tính từ số frame từng chunk, nên chỉ thay tổng bằng số frame thật của WAV."""
+    if (isinstance(timeline, dict) and timeline.get("total_frames") == WAV_FRAME_CAP
+            and frames > WAV_FRAME_CAP):
+        return {**timeline, "total_frames": frames}
+    return timeline
 
 
 def validate_timeline(timeline, samplerate: int, frames: int) -> dict | None:
@@ -659,8 +671,7 @@ def _default_description(values: dict, chapter_titles, music, extra: str = "", p
 def audio_duration_seconds(path) -> float:
     """Độ dài file audio theo giây, 0.0 nếu không đọc được."""
     try:
-        info = sf.info(str(path))
-        return info.frames / info.samplerate if info.samplerate else 0.0
+        return audio_info(path).duration
     except (OSError, TypeError, ValueError, RuntimeError, sf.SoundFileError):
         return 0.0
 

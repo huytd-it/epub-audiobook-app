@@ -33,8 +33,13 @@ def handle(ctx) -> dict:
     ):
         # First attempt (or a payload without a usable draw): roll once and
         # persist, so every later attempt of this job is stable. A new job
-        # for a fresh patch always rolls a different draw.
-        variation = background_gen.roll_variation()
+        # for a fresh patch always rolls a different draw. Style đã khóa theo
+        # sách (payload["style"], ghi ở lần enqueue đầu tiên) được giữ nguyên
+        # cho mọi tập; job cũ không có style thì rút ngẫu nhiên như trước.
+        locked_style = payload.get("style")
+        variation = background_gen.roll_variation(
+            style=locked_style if locked_style in background_gen.STYLES else None
+        )
         store.update_payload(
             ctx.conn, ctx.job.id, {**payload, "variation": variation},
             worker_id=ctx.job.worker_id,

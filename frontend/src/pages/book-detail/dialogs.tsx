@@ -36,6 +36,7 @@ import {
 import { CheckField, Field, TabBar, TtsOptionsFields, checkboxClass, fieldClass, selectClass } from "./parts";
 import { BackgroundPicker } from "./BackgroundPicker";
 import { SubtitleFields } from "./SubtitleFields";
+import { BackgroundCardFields, VideoTextOverlayFields } from "./VideoLayoutFields";
 import { MusicMixFields } from "./MusicMixFields";
 import { ReplaceRulesPanel } from "./ReplaceRulesPanel";
 import { AiContentGenerator, GeneratedYoutubeContent, YouTubeConfigFields } from "./YouTubeFields";
@@ -1191,6 +1192,18 @@ export function ConfigDialog({
                   label="Hiện tên giọng đọc + TTS model"
                 />
               </div>
+
+              {videoConfig.background_type !== "gameplay" && (
+                <BackgroundCardFields
+                  config={videoConfig}
+                  onChange={(patch) => setVideoConfig({ ...videoConfig, ...patch })}
+                />
+              )}
+
+              <VideoTextOverlayFields
+                value={videoConfig.video_text_overlays}
+                onChange={(layers) => setVideoConfig({ ...videoConfig, video_text_overlays: layers })}
+              />
 
               <section className="space-y-3 rounded-md border border-border p-3">
                 <div className="flex items-start justify-between gap-3">

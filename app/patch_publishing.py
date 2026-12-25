@@ -5,6 +5,7 @@ import json
 import logging
 import sqlite3
 import soundfile as sf
+from app.audio_info import audio_info
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -18,11 +19,19 @@ from app.video_integrity import validate_video
 from app.video_publish import publish_validated_video
 from app.youtube_metadata import (get_book_youtube_config, get_patch_youtube_override,
                                   resolve_patch_chapter_range, resolve_patch_youtube_metadata,
-                                  validate_book_youtube_config, validate_timeline)
+                                  validate_book_youtube_config, validate_timeline,
+                                  repair_capped_timeline)
 from app.video_config import get_book_video_config
 from app.production_defaults import (get_effective_branding_config,
                                      get_effective_video_config, get_effective_youtube_config,
                                      resolve_effective_youtube_metadata, resolve_voice_clip)
+
+def _patch_thumbnail(book, patch, font_path=None, *, branding=None):
+    """Thumbnail YouTube của tập: ảnh MediaVault riêng nếu có, nếu không là overlay chung."""
+    if image_overlay.vault_thumbnail_source(patch) is not None:
+        return image_overlay.ensure_patch_thumbnail(book, patch, font_path, branding=branding)
+    return ensure_patch_overlay(book, patch, font_path, branding=branding)
+
 
 STAGES = ("thumbnail", "video", "upload", "thumbnail_setting", "playlist", "published")
 
@@ -101,8 +110,8 @@ def _timeline_status(patch) -> str:
         return "missing"
     try:
         timeline = json.loads(sidecar.read_text(encoding="utf-8"))
-        info = sf.info(str(audio))
-        checked = validate_timeline(timeline, info.samplerate, info.frames)
+        info = audio_info(audio)
+        checked = validate_timeline(repair_capped_timeline(timeline, info.frames), info.samplerate, info.frames)
     except (OSError, ValueError, TypeError, json.JSONDecodeError, sf.SoundFileError):
         return "invalid"
     return "valid" if checked is not None else "invalid"
@@ -257,8 +266,7 @@ def build_enqueue_snapshot(conn: sqlite3.Connection, book, patch, resolved: dict
     if background_type == "gameplay":
         from app.gameplay_pool import ensure_patch_coverage
         from app.gameplay_registry import get_game, resolve_game_id
-        info = sf.info(str(media.get("audio_path") or patch.audio_path))
-        duration = info.frames / info.samplerate
+        duration = audio_info(media.get("audio_path") or patch.audio_path).duration
         width, height = (int(v) for v in str(render_config.get("resolution") or "1920x1080").split("x"))
         gameplay_config = config.get("gameplay", {})
         game_id = resolve_game_id(gameplay_config, book_id=book.id, patch_id=patch.id,
@@ -307,6 +315,8 @@ def build_enqueue_snapshot(conn: sqlite3.Connection, book, patch, resolved: dict
             "subtitle_enabled", "subtitle_font_size", "subtitle_color", "subtitle_position",
             "subtitle_background_enabled", "subtitle_background_color", "subtitle_background_opacity",
             "subtitle_font_family", "subtitle_background_padding",
+            "background_card_enabled", "background_card_width_min", "background_card_width_max",
+            "video_text_overlays",
         )},
     }
     media["render_snapshot"] = snapshot
@@ -386,7 +396,7 @@ def warm_patch_thumbnail(inputs) -> None:
             branding = get_effective_branding_config(conn, book)
         finally:
             conn.close()
-        ensure_patch_overlay(book, patch, settings.default_font_path or None, branding=branding)
+        _patch_thumbnail(book, patch, settings.default_font_path or None, branding=branding)
     except Exception:  # noqa: BLE001 - purely an optimization; the real render still runs
         logging.getLogger(__name__).warning(
             "thumbnail pre-render failed for patch %s; falling back to rendering under the lock",
@@ -460,8 +470,9 @@ def enqueue_patch_publish(conn: sqlite3.Connection, patch_id: int, *, force_new:
              "source_image": patch.image_path,
              "thumbnail_path": existing["thumbnail_path"] if existing else None,
              "render_config": render_config}
-    thumbnail = ensure_patch_overlay(book, patch, settings.default_font_path or None,
-                                     branding=branding) or media["thumbnail_path"]
+    # Thumbnail YouTube: ảnh MediaVault riêng của tập nếu có, nếu không thì overlay chung.
+    thumbnail = _patch_thumbnail(book, patch, settings.default_font_path or None,
+                                 branding=branding) or media["thumbnail_path"]
     thumbnail_ready = bool(thumbnail and Path(thumbnail).is_file())
     media["thumbnail_path"] = thumbnail
     now = _now()
@@ -556,7 +567,7 @@ def run_patch_publish_stage(conn: sqlite3.Connection, patch_id: int) -> dict:
             current_stage = "thumbnail"
             patch = get_patch(conn, patch_id); book = get_book(conn, patch.book_id)
             branding = get_effective_branding_config(conn, book) if book else {}
-            path = ensure_patch_overlay(book, patch, settings.default_font_path or None, branding=branding)
+            path = _patch_thumbnail(book, patch, settings.default_font_path or None, branding=branding)
             if not path or not Path(path).is_file(): raise ValueError("patch thumbnail could not be created")
             conn.execute("UPDATE patch_pipeline SET stage='video', thumbnail_status='done', thumbnail_path=? WHERE patch_id=?", (path, patch_id)); conn.commit()
         row = _row(conn, patch_id)
@@ -572,10 +583,15 @@ def run_patch_publish_stage(conn: sqlite3.Connection, patch_id: int) -> dict:
             _real_audio = _resolve_audio(patch)
             _audio_for_segment = str(_real_audio) if _real_audio is not None else patch.audio_path
             output = row["video_path"] or str(Path(_audio_for_segment or "").with_suffix(".mp4"))
+            still = row["thumbnail_path"]
+            if image_overlay.is_vault_thumbnail(still):
+                # Ảnh MediaVault chỉ cho thumbnail YouTube; hình trong video là overlay chung.
+                still = ensure_patch_overlay(book, patch, settings.default_font_path or None,
+                                             branding=get_effective_branding_config(conn, book)) or still
             publish_validated_video(
                 output,
                 lambda temp: video_gen.generate_segment(
-                    row["thumbnail_path"], _audio_for_segment, temp,
+                    still, _audio_for_segment, temp,
                     resolution=tuple(map(int, book.video_resolution.split("x"))),
                     fps=book.video_fps or 30,
                 ),

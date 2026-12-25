@@ -10,6 +10,7 @@ import tempfile
 import soundfile as sf
 
 from app import gameplay_renderer, image_overlay, media_library, repository, video_gen
+from app.audio_info import audio_info
 from app.gameplay_repository import apply_replay_stats, consume_reserved, load_replay
 from app.config import settings
 from app.image_overlay import save_video_branding
@@ -62,8 +63,9 @@ def _expected_duration_seconds(audio_path: str, render_config: dict) -> float | 
         for path in [audio_path]:
             if not path or not Path(path).is_file():
                 continue
-            info = sf.info(str(path))
-            total += info.frames / info.samplerate
+            # audio_info, không phải sf.info: WAV > 4 GiB có header tràn và sf.info
+            # kẹp ở 2**31-1 frame (job 13559: video đúng 55679s bị coi là lệch 44739s).
+            total += audio_info(path).duration
         return total
     except (OSError, RuntimeError, ValueError, sf.SoundFileError):
         return None
@@ -159,6 +161,16 @@ def _account_render_attempt(ctx, patch_id: int, pipeline, recovery_upload_id: in
     return next_attempts
 
 
+def _card_options(config: dict, thumbnail: str | None) -> dict:
+    """kwargs cho generate_background_sequence khi bật chế độ card (thumbnail làm
+    nền, ảnh/video nền thành card nghiêng); {} khi tắt hoặc thiếu thumbnail."""
+    if not config.get("background_card_enabled") or not thumbnail or not Path(thumbnail).is_file():
+        return {}
+    low = config.get("background_card_width_min") or video_gen.CARD_WIDTH_RANGE[0]
+    high = config.get("background_card_width_max") or video_gen.CARD_WIDTH_RANGE[1]
+    return {"base_image": thumbnail, "card_width_range": (float(low), float(high))}
+
+
 def _render_from_snapshot(ctx, patch, book, pipeline: dict, snapshot: dict) -> str:
     """Render theo snapshot đóng băng lúc enqueue — config/audio/media không được
     đọc lại từ DB; bất kỳ lệch lạc nào (audio đổi, media thiếu) là fatal."""
@@ -169,12 +181,21 @@ def _render_from_snapshot(ctx, patch, book, pipeline: dict, snapshot: dict) -> s
     if not Path(audio).is_file():
         raise JobFatalError(f"source_unavailable: audio missing: {audio}")
     thumbnail = snapshot.get("thumbnail_path")
-    if not thumbnail or not Path(thumbnail).is_file():
+    vault_thumb = image_overlay.is_vault_thumbnail(thumbnail)
+    if not vault_thumb and (not thumbnail or not Path(thumbnail).is_file()):
         raise JobFatalError(f"source_unavailable: thumbnail missing: {thumbnail}")
     render_config = snapshot.get("render_config")
     if not isinstance(render_config, dict):
         raise JobFatalError("source_unavailable: invalid render config snapshot")
     branding = snapshot.get("branding") if isinstance(snapshot.get("branding"), dict) else None
+    # Thumbnail từ MediaVault chỉ dành cho YouTube (và có thể đã bị đổi ảnh sau khi
+    # enqueue): card/ảnh dự phòng trong video vẫn là overlay chung của sách.
+    video_still = thumbnail
+    if vault_thumb:
+        video_still = image_overlay.ensure_patch_overlay(
+            book, patch, settings.default_font_path or None, branding=branding)
+        if not video_still or not Path(video_still).is_file():
+            raise JobFatalError("source_unavailable: không tạo được overlay của tập")
     for key in ("music_path",):
         value = render_config.get(key)
         if value and not Path(value).is_file():
@@ -185,7 +206,7 @@ def _render_from_snapshot(ctx, patch, book, pipeline: dict, snapshot: dict) -> s
     _step(ctx, 1, "overlay")
     _step(ctx, 2, "encoding")
     background_type = snapshot.get("background_type", "media")
-    image = snapshot.get("image") or thumbnail
+    image = snapshot.get("image") or video_still
     if background_type == "media" and (not image or not Path(image).is_file()):
         raise JobFatalError(f"source_unavailable: background missing: {image}")
     sequence = bool(snapshot.get("sequence"))
@@ -217,11 +238,14 @@ def _render_from_snapshot(ctx, patch, book, pipeline: dict, snapshot: dict) -> s
     }
     seq_config = snapshot.get("sequence_config") or {}
     waveform_config = seq_config
+    # Snapshot cũ (trước khi có card) không mang khoá này -> render như trước.
+    card = _card_options(seq_config, video_still)
 
     # Transparent branding layers (plus a moving-watermark sidecar) for FFmpeg.
     branding_overlay_path = save_video_branding(
         resolution, branding,
-        Path(settings.data_root) / "books" / str(book.id) / ".branding" / f"branding_{patch.id}.png")
+        Path(settings.data_root) / "books" / str(book.id) / ".branding" / f"branding_{patch.id}.png",
+        text_overlays=seq_config.get("video_text_overlays"), book=book, patch=patch)
 
     def render_main(target: str) -> None:
         if background_type == "gameplay":
@@ -292,7 +316,18 @@ def _render_from_snapshot(ctx, patch, book, pipeline: dict, snapshot: dict) -> s
                 ken_burns=bool(seq_config.get("ken_burns_enabled")),
                 progress_bar=bool(seq_config.get("progress_bar_enabled")),
                 **common, waveform_config=waveform_config,
-                branding_overlay_path=branding_overlay_path,
+                branding_overlay_path=branding_overlay_path, **card,
+            )
+        elif card and video_gen.is_video_background(image):
+            # Một video nền duy nhất: vẫn đặt thành card trên thumbnail.
+            video_gen.generate_background_sequence(
+                [image], audio, target,
+                image_duration=float(seq_config.get("image_duration_seconds", 15)),
+                seed=f"{book.id}-{patch.id}", start_index=patch.patch_index,
+                music_path=music_path, music_volume=music_volume, music_mix=music_mix,
+                progress_bar=bool(seq_config.get("progress_bar_enabled")),
+                **common, waveform_config=waveform_config,
+                branding_overlay_path=branding_overlay_path, **card,
             )
         else:
             video_gen.generate_segment(
@@ -423,6 +458,12 @@ def handle(ctx) -> dict:
                 return {"output_path": output, "video_id": video["id"], "youtube": None,
                 "render": render_stats(ctx)}
             image = recovery_pipeline["thumbnail_path"]
+            if image and image_overlay.is_vault_thumbnail(image):
+                # Thumbnail lấy từ MediaVault chỉ dành cho YouTube: video dựng bằng
+                # overlay chung như trước.
+                image = image_overlay.ensure_patch_overlay(
+                    book, patch, settings.default_font_path or None,
+                    branding=get_effective_branding_config(ctx.conn, book)) or image
             if not image or not Path(image).is_file():
                 raise JobFatalError(f"source_unavailable: thumbnail missing: {image}")
             if render_config is not None and not isinstance(render_config, dict):
@@ -497,7 +538,14 @@ def handle(ctx) -> dict:
             # Transparent branding layers (plus a moving-watermark sidecar) for FFmpeg.
             branding_overlay_path = save_video_branding(
                 resolution, branding,
-                Path(settings.data_root) / "books" / str(book.id) / ".branding" / f"branding_{patch.id}.png")
+                Path(settings.data_root) / "books" / str(book.id) / ".branding" / f"branding_{patch.id}.png",
+                text_overlays=config.get("video_text_overlays"), book=book, patch=patch)
+            card_thumbnail = None
+            if config.get("background_card_enabled") and (sequence or video_gen.is_video_background(raw_bg)):
+                card_thumbnail = image_overlay.ensure_patch_overlay(
+                    book, patch, settings.default_font_path or None, branding=branding,
+                    extra_overlays=image_overlay.narrator_credit_overlays(book, config, patch))
+            card = _card_options(config, card_thumbnail)
 
             # Legacy path không có snapshot: dùng audio đã resolve (chỉ-đọc)
             _audio = _resolved_audio
@@ -515,7 +563,17 @@ def handle(ctx) -> dict:
                         ken_burns=bool(config.get("ken_burns_enabled")),
                         progress_bar=bool(config.get("progress_bar_enabled")), **common,
                         waveform_config=config,
-                        branding_overlay_path=branding_overlay_path,
+                        branding_overlay_path=branding_overlay_path, **card,
+                    )
+                elif card and video_gen.is_video_background(image):
+                    video_gen.generate_background_sequence(
+                        [image], _audio, target,
+                        image_duration=float(config.get("image_duration_seconds", 15)),
+                        seed=f"{book.id}-{patch.id}", start_index=patch.patch_index,
+                        music_path=music_path, music_volume=book.music_volume, music_mix=config,
+                        progress_bar=bool(config.get("progress_bar_enabled")), **common,
+                        waveform_config=config,
+                        branding_overlay_path=branding_overlay_path, **card,
                     )
                 else:
                     video_gen.generate_segment(

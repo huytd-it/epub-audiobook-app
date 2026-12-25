@@ -1,10 +1,11 @@
 import React from "react";
 import { Captions } from "lucide-react";
+import { useFontCatalog } from "@/lib/fonts";
 import { VideoConfig } from "./types";
 import { CheckField, Field, selectClass } from "./parts";
 
-/** Font Windows có sẵn và đủ dấu tiếng Việt. libass tìm font theo tên, nên giá trị
- * phải là tên family chứ không phải tên file. */
+/** Font Windows có sẵn và đủ dấu tiếng Việt (font Google bundle nạp thêm từ /api/fonts).
+ * libass tìm font theo tên, nên giá trị phải là tên family chứ không phải tên file. */
 export const SUBTITLE_FONT_FAMILIES = [
   "Segoe UI",
   "Segoe UI Semibold",
@@ -47,10 +48,11 @@ export function SubtitleFields({
   onChange: (patch: Partial<SubtitleConfig>) => void;
   description?: React.ReactNode;
 }) {
+  const catalog = useFontCatalog();
   const fontFamily = config.subtitle_font_family || "Segoe UI";
-  const fontOptions = SUBTITLE_FONT_FAMILIES.includes(fontFamily)
-    ? SUBTITLE_FONT_FAMILIES
-    : [fontFamily, ...SUBTITLE_FONT_FAMILIES];
+  // Font Windows + font Google bundle của dự án (backend /api/fonts).
+  const families = Array.from(new Set([...SUBTITLE_FONT_FAMILIES, ...catalog.subtitle_families]));
+  const fontOptions = families.includes(fontFamily) ? families : [fontFamily, ...families];
   const padding = config.subtitle_background_padding ?? 16;
   const box = config.subtitle_background_enabled;
 

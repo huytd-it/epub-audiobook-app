@@ -23,7 +23,7 @@ const WORKER_TYPES = [
   ["standalone_video", "Video độc lập"], ["youtube_upload", "YouTube upload"],
   ["youtube_metadata_gen", "Sinh nội dung YouTube"],
   ["background_gen", "Tạo ảnh nền"], ["gameplay_clip", "Gameplay clip"],
-  ["gameplay_batch", "Gameplay hàng loạt"],
+  ["gameplay_batch", "Gameplay hàng loạt"], ["thumb_from_vault", "Thumbnail từ Vault"],
 ] as const;
 type WorkerType = typeof WORKER_TYPES[number][0];
 const WORKER_LABELS: Record<string, string> = Object.fromEntries(WORKER_TYPES);
@@ -156,6 +156,7 @@ function jobTypeLabel(jobType: string) {
   if (jobType.includes("tts")) return "TTS";
   // Loại này chứa "youtube" nên phải xử lý trước fallback bên dưới.
   if (jobType === "youtube_metadata_gen") return "Sinh nội dung YouTube";
+  if (jobType === "thumb_from_vault") return "Thumbnail từ Vault";
   if (jobType.includes("youtube")) return "YouTube";
   if (jobType.includes("video")) return "Video";
   return jobType;

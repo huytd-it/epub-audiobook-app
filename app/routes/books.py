@@ -840,6 +840,7 @@ def get_overlay_config(request: Request, book_id: int):
         "fonts": image_overlay.list_overlay_fonts(),
         "backgrounds": _list_backgrounds(),
         "background_path": book.background_image_path,
+        "ai_background_style": config.get("ai_background_style"),
         "placeholders": [
             {"key": "book_title", "label": "Book Title"},
             {"key": "patch_name", "label": "Patch Name"},
@@ -898,6 +899,7 @@ async def update_overlay_config(request: Request, book_id: int):
                 path = image_overlay.get_patch_overlay_path(book_id, patch.patch_index)
                 if path.exists():
                     path.unlink()
+                image_overlay.remove_stale_vault_thumbnails(book_id, patch.patch_index)
 
         # Ảnh bìa podcast cắt ra từ chính thumbnail, nên cũng lỗi thời theo.
         cover = image_overlay.get_podcast_cover_path(book_id)
@@ -1953,6 +1955,9 @@ async def regenerate_thumbnails(request: Request, book_id: int):
     for patch in target_patches:
         try:
             output = image_overlay.ensure_patch_overlay(book, patch, font_path, force=True, branding=branding)
+            if image_overlay.vault_thumbnail_source(patch) is not None:
+                output = image_overlay.ensure_patch_thumbnail(book, patch, font_path, force=True,
+                                                              branding=branding)
             if not output or not Path(output).is_file():
                 raise RuntimeError("Không thể tạo file thumbnail")
             generated.append(patch.id)
@@ -1965,6 +1970,12 @@ async def regenerate_thumbnails(request: Request, book_id: int):
         with locked_conn(request) as conn:
             conn.execute(
                 f"UPDATE patch_pipeline SET thumbnail_status='pending' WHERE patch_id IN ({','.join(['?'] * len(generated))})",
+                generated,
+            )
+            # Chữ/logo trên thumbnail Vault vừa đổi: bản trên YouTube đã cũ.
+            conn.execute(
+                "UPDATE patch SET thumbnail_pushed_path=NULL WHERE thumbnail_image_path IS NOT NULL"
+                f" AND id IN ({','.join(['?'] * len(generated))})",
                 generated,
             )
             conn.commit()

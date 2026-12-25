@@ -11,7 +11,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Callable
 
-from app import media_library, music_bed, subtitle_gen
+from app import font_catalog, media_library, music_bed, subtitle_gen
 from app.audio_mastering import VIDEO_SAMPLE_RATE, VIDEO_TARGET_LUFS, loudnorm_filter
 from app.config import settings
 from app.models import Book, Patch
@@ -287,7 +287,9 @@ def _build_fit_filter(width: int, height: int, mode: str = "contain") -> str:
 # build's libass uses automatically. fontsdir is kept as an explicit,
 # verified-working fallback rather than relied on alone - see
 # _build_subtitle_filter's docstring.
-_SUBTITLE_FONTS_DIR = r"C:\Windows\Fonts"
+# fontsdir points at the project's bundled (Google) fonts; Windows fonts are
+# still found by family name through DirectWrite, so both sets are usable.
+_SUBTITLE_FONTS_DIR = str(font_catalog.BUNDLED_FONT_DIR)
 _SUBTITLE_ALIGNMENT_BY_POSITION = {"top": 8, "center": 5, "bottom": 2}
 
 
@@ -1154,6 +1156,74 @@ def _probe_duration(path: str) -> float:
     return max(0.01, float(result.stdout.strip()))
 
 
+# --- thumbnail-backed "card" backgrounds ---------------------------------------
+# The patch thumbnail fills the frame as a still backdrop and every background
+# (still or clip) sits on top of it as a slightly tilted, slightly smaller card
+# with a thin border and a soft drop shadow. The tilt, width and nudge are drawn
+# once per patch from a seeded RNG: every background of one video shares the
+# same card, the next patch gets a different one, and a re-render of the same
+# patch comes out identical.
+CARD_WIDTH_RANGE = (70, 80)         # card width, % of the frame width (configurable)
+CARD_ANGLE_RANGE = (1.5, 4.5)       # absolute tilt in degrees, sign is random
+CARD_JITTER = 0.025                 # max centre nudge as a share of the frame
+CARD_BORDER = 0.006                 # border thickness as a share of the frame width
+CARD_SHADOW_OPACITY = 0.55
+
+
+def card_layout(seed: str, width_range: tuple[float, float] | None = None) -> dict:
+    """Geometry of the background card for one patch (see CARD_* above).
+
+    width_range is (min, max) in % of the frame width; the drawn width lands
+    anywhere inside it, so min == max pins the size and only the tilt varies."""
+    rng = random.Random(f"{seed}:card")
+    low, high = sorted(width_range or CARD_WIDTH_RANGE)
+    angle = rng.uniform(*CARD_ANGLE_RANGE) * rng.choice((-1, 1))
+    return {
+        "scale": rng.uniform(low, high) / 100,
+        "angle": angle,
+        "dx": rng.uniform(-CARD_JITTER, CARD_JITTER),
+        "dy": rng.uniform(-CARD_JITTER, CARD_JITTER),
+    }
+
+
+def _card_piece_graph(width: int, height: int, fps: int, length: float, layout: dict,
+                      *, ken_burns: bool = False) -> str:
+    """filter_complex for one piece: input 0 = thumbnail, input 1 = background.
+
+    Output label is [vout], already yuv420p limited range. The shadow is built
+    from a single solid frame and looped, so its blur is paid once per piece
+    rather than once per frame."""
+    card_w = _even(width * layout["scale"])
+    card_h = _even(card_w * height / width)
+    border = max(2, round(width * CARD_BORDER))
+    outer_w, outer_h = card_w + 2 * border, card_h + 2 * border
+    angle = f"{layout['angle'] * 3.141592653589793 / 180:.6f}"
+    rotate = f"rotate=a={angle}:c=none:ow=rotw({angle}):oh=roth({angle})"
+    blur = max(6, round(width * 0.008))
+    pad = blur * 3
+    shadow_dx, shadow_dy = round(width * 0.006), round(height * 0.012)
+    x = f"(W-w)/2+{round(width * layout['dx'])}"
+    y = f"(H-h)/2+{round(height * layout['dy'])}"
+    content = (f"scale={card_w}:{card_h}:force_original_aspect_ratio=increase,"
+               f"crop={card_w}:{card_h},setsar=1")
+    if ken_burns:
+        content += (f",zoompan=z='min(zoom+0.0005,1.15)':d={max(1, int(length * fps))}"
+                    f":x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s={card_w}x{card_h}:fps={fps}")
+    return ";".join([
+        f"[0:v]scale={width}:{height}:force_original_aspect_ratio=increase,"
+        f"crop={width}:{height},setsar=1,fps={fps},format=rgba[base]",
+        f"[1:v]{content},fps={fps},format=rgba,"
+        f"pad={outer_w}:{outer_h}:{border}:{border}:color=white,{rotate}[card]",
+        f"color=c=black:s={outer_w}x{outer_h}:r={fps},format=rgba,"
+        f"colorchannelmixer=aa={CARD_SHADOW_OPACITY},{rotate},"
+        f"pad=iw+{2 * pad}:ih+{2 * pad}:{pad}:{pad}:color=black@0,gblur=sigma={blur},"
+        "trim=end_frame=1,loop=loop=-1:size=1[shadow]",
+        f"[base][shadow]overlay=x='{x}+{shadow_dx}':y='{y}+{shadow_dy}':shortest=0[based]",
+        f"[based][card]overlay=x='{x}':y='{y}':shortest=1,format=yuv420p"
+        f"{_LIMITED_RANGE_SUFFIX}[vout]",
+    ])
+
+
 def generate_background_sequence(
     backgrounds: list[str], audio_path: str, out_path: str, *,
     resolution: tuple[int, int], fps: int, image_duration: float,
@@ -1167,14 +1237,26 @@ def generate_background_sequence(
     ken_burns: bool = False, progress_bar: bool = False,
     waveform_config: dict | None = None,
     branding_overlay_path: str | None = None,
+    base_image: str | None = None,
+    card_width_range: tuple[float, float] | None = None,
 ) -> None:
-    """Render rotating silent backgrounds, then mux narration/music once."""
+    """Render rotating silent backgrounds, then mux narration/music once.
+
+    base_image: when given (the patch thumbnail), it becomes the still backdrop
+    of every piece and each background is laid over it as a tilted card - see
+    _card_piece_graph. The card geometry comes from card_layout(seed), so it
+    stays fixed for the whole video. card_width_range is its (min, max) width in
+    % of the frame. fit_mode is then unused: the card always crops to fill."""
     _ensure_out_dir(out_path)
     duration = _probe_duration(audio_path)
     # Built before the (expensive) background pieces so a broken music input
     # fails fast; deleted again once the final mux has consumed it.
     music_path, loop_music = _prepare_music_bed(audio_path, music_path, out_path, music_mix)
     valid = [p for p in backgrounds if Path(p).is_file()]
+    if base_image and not Path(base_image).is_file():
+        logger.warning("thumbnail backdrop missing, rendering full-frame backgrounds: %s", base_image)
+        base_image = None
+    layout = card_layout(seed, card_width_range) if base_image else None
     plan = plan_background_segments(
         valid, duration, image_duration, mode, seed=seed, start_index=start_index,
         clip_duration=_video_background_duration_probe())
@@ -1196,6 +1278,26 @@ def generate_background_sequence(
         pieces = []
         for index, (background, length) in enumerate(plan):
             piece = str(Path(temp) / f"piece_{index:04d}.mp4")
+            if base_image:
+                graph = _card_piece_graph(
+                    width, height, fps, length, layout,
+                    ken_burns=ken_burns and not is_video_background(background))
+                if progress_bar:
+                    graph = graph.removesuffix("[vout]") + (
+                        f",drawbox=x=0:y=ih-8:w='iw*t/{max(length, 0.01)}':h=8:color=white@0.85:t=fill[vout]")
+                loop = ["-stream_loop", "-1"] if is_video_background(background) else ["-loop", "1"]
+                cmd = [
+                    settings.get_ffmpeg_path(), "-y", "-loop", "1", "-i", base_image,
+                    *loop, "-i", background,
+                    "-filter_complex", graph, "-map", "[vout]",
+                    "-t", str(length), "-an", "-c:v", video_codec,
+                    "-pix_fmt", "yuv420p", "-r", str(fps),
+                    ("-cq" if video_codec == "h264_nvenc" else "-crf"), str(quality),
+                    piece,
+                ]
+                _run_encoder(cmd)
+                pieces.append(piece)
+                continue
             if is_video_background(background):
                 inputs = [settings.get_ffmpeg_path(), "-y", "-stream_loop", "-1", "-i", background]
             else:
@@ -1476,6 +1578,15 @@ def generate_full_video(
                           patch_id=_p.id, **{k: v for k, v in fields.items() if k != "path"})
 
             shared = media_library.expand_backgrounds(video_config)
+            card: dict = {}
+            if (video_config or {}).get("background_card_enabled"):
+                thumbnail = image_overlay.ensure_patch_overlay(
+                    book, patch, font_path,
+                    extra_overlays=image_overlay.narrator_credit_overlays(book, video_config, patch))
+                if thumbnail:
+                    card = {"base_image": thumbnail, "card_width_range": (
+                        float(video_config.get("background_card_width_min") or CARD_WIDTH_RANGE[0]),
+                        float(video_config.get("background_card_width_max") or CARD_WIDTH_RANGE[1]))}
             raw_for_greeting = resolve_configured_patch_image(patch, video_config, resolve_patch_image(patch, book, default_image) or default_image)
             greeting_paths = []
             if raw_for_greeting and intro_audio:
@@ -1497,7 +1608,7 @@ def generate_full_video(
                     ken_burns=bool((video_config or {}).get("ken_burns_enabled")),
                     progress_bar=bool((video_config or {}).get("progress_bar_enabled")),
                     waveform_config=video_config,
-                    branding_overlay_path=branding_overlay_path,
+                    branding_overlay_path=branding_overlay_path, **card,
                 )
                 if raw_for_greeting and outro_audio:
                     outro_path = str(tmp_dir / f"outro_{i:04d}.mp4")
@@ -1513,6 +1624,31 @@ def generate_full_video(
             if not raw_bg:
                 _emit(on_progress, "video.segment_skipped",
                       patch_index=patch.patch_index, reason="no_image")
+                continue
+
+            if is_video_background(raw_bg) and card:
+                # A lone video background still becomes a card over the thumbnail.
+                generate_background_sequence(
+                    [raw_bg], patch.audio_path, seg_path, resolution=resolution, fps=fps,
+                    image_duration=float((video_config or {}).get("image_duration_seconds", 15)),
+                    seed=f"{getattr(book, 'id', '')}-{patch.id}", music_path=music_path,
+                    music_volume=music_volume, music_mix=music_mix, codec=codec, quality=quality,
+                    audio_bitrate=audio_bitrate, on_progress=_seg_progress,
+                    start_index=patch.patch_index,
+                    progress_bar=bool((video_config or {}).get("progress_bar_enabled")),
+                    waveform_config=video_config,
+                    branding_overlay_path=branding_overlay_path, **card,
+                )
+                segment_paths.extend(greeting_paths[:1])
+                segment_paths.append(seg_path)
+                if raw_for_greeting and outro_audio:
+                    outro_path = str(tmp_dir / f"outro_{i:04d}.mp4")
+                    generate_segment(raw_for_greeting, outro_audio, outro_path, image_type="none", resolution=resolution, fps=fps, fit_mode=fit_mode, codec=codec, quality=quality, audio_bitrate=audio_bitrate, branding_overlay_path=branding_overlay_path)
+                    segment_paths.append(outro_path)
+                _emit(on_progress, "video.segment_done",
+                      patch_index=patch.patch_index, patch_id=patch.id,
+                      segment_index=len(segment_paths),
+                      progress=f"{len(segment_paths)}/{len(eligible)}")
                 continue
 
             if is_video_background(raw_bg):

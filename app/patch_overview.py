@@ -55,10 +55,10 @@ def classify_patch(row: dict, live_job: dict | None) -> str:
 _OVERVIEW_SQL = """
 SELECT p.id, p.book_id, p.patch_index, p.name, p.status, p.chapter_start, p.chapter_end,
        p.chapter_no_start, p.chapter_no_end, p.chunk_count, p.next_chunk_index,
-       p.error_message, p.audio_path, p.updated_at,
+       p.error_message, p.audio_path, p.image_path, p.updated_at,
        b.title AS book_title, b.updated_at AS book_updated_at,
        b.auto_create_video, b.auto_upload_youtube,
-       pp.stage, pp.video_status, pp.upload_status, pp.last_error,
+       pp.stage, pp.video_status, pp.upload_status, pp.last_error, pp.thumbnail_status,
        yu.status AS upload_status_row, yu.youtube_video_id, yu.error_message AS upload_error
   FROM patch p
   JOIN book b ON b.id = p.book_id
@@ -98,6 +98,8 @@ def _item(row: dict) -> dict:
         "chapter_start": row["chapter_start"], "chapter_end": row["chapter_end"],
         "chapter_no_start": row["chapter_no_start"], "chapter_no_end": row["chapter_no_end"],
         "status": row["status"], "phase": row["phase"],
+        "has_patch_image": bool(row["image_path"]),
+        "thumbnail_status": row["thumbnail_status"] or "pending",
         "chunk_count": row["chunk_count"], "next_chunk_index": row["next_chunk_index"],
         "error_message": row["error_message"] or row["upload_error"] or row["last_error"],
         "pipeline": None if row["stage"] is None else {
