@@ -2081,8 +2081,14 @@ def _plan_auto_build_for(
     start_chapter: int,
     end_chapter: int,
     patch_size: int,
+    patch_count: int | None = None,
 ) -> dict:
-    """Plan a safe rebuild for a normalized range against a given patch list."""
+    """Plan a safe rebuild for a normalized range against a given patch list.
+
+    With *patch_count* the chapters left to build (after locking/widening) are
+    split into exactly that many patches, sizes differing by at most one, and
+    *patch_size* is ignored.
+    """
     locked_patches = [patch for patch in existing if patch.id in lock_reasons]
     blocked_patch = (
         max(locked_patches, key=lambda patch: patch.chapter_end) if locked_patches else None
@@ -2123,25 +2129,10 @@ def _plan_auto_build_for(
             "effective_start": eff_start,
             "effective_end": eff_end,
             "replaced_ids": [],
+            "renumbered": {},
             "blocked_end_chapter": blocked_end,
             "blocked_patch_index": blocked_patch.patch_index if blocked_patch is not None else None,
         }
-
-    while True:
-        expanded = False
-        for patch in unlocked:
-            if patch.chapter_end < eff_start or patch.chapter_start > eff_end:
-                continue
-            if patch.chapter_start < eff_start and patch.chapter_start > (
-                blocked_end if blocked_end is not None else -1
-            ):
-                eff_start = patch.chapter_start
-                expanded = True
-            if patch.chapter_end > eff_end:
-                eff_end = patch.chapter_end
-                expanded = True
-        if not expanded:
-            break
 
     replaced = [
         patch for patch in unlocked
@@ -2189,26 +2180,80 @@ def _plan_auto_build_for(
             segments.append(seg)
 
     planned_ranges: list[tuple[int, int]] = []
-    for seg in segments:
-        for offset in range(0, len(seg), patch_size):
-            chunk = seg[offset : offset + patch_size]
+    if patch_count is not None and segments:
+        # Only the chapter prefix can be locked, so the rest is one segment.
+        if len(segments) > 1:
+            raise ValueError("cannot split by patch_count around locked patches")
+        seg = segments[0]
+        if patch_count > len(seg):
+            raise ValueError(
+                f"chỉ có {len(seg)} chương, không chia được thành {patch_count} patch"
+            )
+        base, extra = divmod(len(seg), patch_count)
+        # Stored as the patch width that later "extend" runs fill up to.
+        patch_size = base + (1 if extra else 0)
+        offset = 0
+        for position in range(patch_count):
+            chunk = seg[offset : offset + base + (1 if position < extra else 0)]
             planned_ranges.append((chunk[0], chunk[-1]))
+            offset += len(chunk)
+    else:
+        for seg in segments:
+            for offset in range(0, len(seg), patch_size):
+                chunk = seg[offset : offset + patch_size]
+                planned_ranges.append((chunk[0], chunk[-1]))
 
-    free_indices = sorted(patch.patch_index for patch in replaced)
-    next_index = max((patch.patch_index for patch in existing), default=-1) + 1
+    # A replaced patch that sticks out of the range keeps its outside chapters as
+    # a patch of its own, so the requested range stays exact and nothing is lost.
+    groups = [(start, end, patch_size, False) for start, end in planned_ranges]
+    for patch in replaced:
+        for lo, hi in (
+            (patch.chapter_start, min(patch.chapter_end, eff_start - 1)),
+            (max(patch.chapter_start, eff_end + 1), patch.chapter_end),
+        ):
+            if blocked_end is not None:
+                lo = max(lo, blocked_end + 1)
+            if lo > hi:
+                continue
+            rows = conn.execute(
+                """SELECT chapter_index FROM chapter
+                   WHERE book_id = ? AND is_excluded = 0 AND chapter_index BETWEEN ? AND ?
+                   ORDER BY chapter_index""",
+                (book_id, lo, hi),
+            ).fetchall()
+            if rows:
+                groups.append(
+                    (rows[0]["chapter_index"], rows[-1]["chapter_index"], patch.patch_size, True)
+                )
+
+    # Patch numbers are episode numbers, so they follow chapter order. Locked
+    # patches keep theirs (published videos); every other patch of the book,
+    # inside the range or not, is numbered on from the locked prefix.
+    replaced_ids = {patch.id for patch in replaced}
+    survivors = [(patch.chapter_start, patch, None) for patch in unlocked if patch.id not in replaced_ids]
+    ordered = sorted(
+        survivors + [(group[0], None, group) for group in groups], key=lambda item: item[0]
+    )
+    taken = {patch.patch_index for patch in kept}
+    number = max(kept, key=lambda patch: patch.chapter_start).patch_index + 1 if kept else 0
+    renumbered: dict[int, int] = {}
     planned: list[dict] = []
-    for start, end in planned_ranges:
-        if free_indices:
-            idx = free_indices.pop(0)
+    for _, survivor, group in ordered:
+        while number in taken:
+            number += 1
+        if survivor is not None:
+            if survivor.patch_index != number:
+                renumbered[survivor.id] = number
         else:
-            idx = next_index
-            next_index += 1
-        entry = _planned_patch_entry(conn, book_id, start, end, idx, patch_size)
-        entry["replaces"] = sorted(
-            patch.patch_index for patch in replaced
-            if not (patch.chapter_end < start or patch.chapter_start > end)
-        )
-        planned.append(entry)
+            start, end, size, leftover = group
+            entry = _planned_patch_entry(conn, book_id, start, end, number, size)
+            entry["leftover"] = leftover
+            entry["replaces"] = sorted(
+                patch.patch_index for patch in replaced
+                if not (patch.chapter_end < start or patch.chapter_start > end)
+            )
+            planned.append(entry)
+        number += 1
 
     return {
         "patches": planned,
@@ -2223,6 +2268,7 @@ def _plan_auto_build_for(
         "effective_start": eff_start,
         "effective_end": eff_end,
         "replaced_ids": [patch.id for patch in replaced],
+        "renumbered": renumbered,
         "blocked_end_chapter": blocked_end,
         "blocked_patch_index": blocked_patch.patch_index if blocked_patch is not None else None,
     }
@@ -2234,22 +2280,28 @@ def preview_auto_build_plan(
     start_chapter: int,
     end_chapter: int | None = None,
     patch_size: int | None = None,
+    patch_count: int | None = None,
 ) -> dict:
     """Plan a safe rebuild without writing to DB.
 
     - Patches with a video (or currently processing) are *kept* untouched; the whole
       chapter prefix up to the largest locked patch is protected.
-    - Other existing patches overlapping the range are replaced, and the range is
-      widened to cover any of those patches fully so no chapter is orphaned.
-    - New patches are grouped by *patch_size*, split at locked patch boundaries.
+    - Other existing patches overlapping the range are replaced. New patches never
+      go outside the range; chapters of a replaced patch that fall outside it are
+      regrouped as separate "leftover" patches.
+    - New patches are grouped by *patch_size*, split at locked patch boundaries,
+      or spread evenly over exactly *patch_count* patches when that is given.
     """
+    if patch_count is not None and patch_count < 1:
+        raise ValueError("patch_count must be >= 1")
     start_chapter, end_chapter, patch_size = _resolve_auto_build_range(
         conn, book_id, start_chapter, end_chapter, patch_size
     )
     existing = list_patches(conn, book_id)
     lock_reasons = patch_lock_reasons(conn, book_id)
     return _plan_auto_build_for(
-        conn, book_id, existing, lock_reasons, start_chapter, end_chapter, patch_size
+        conn, book_id, existing, lock_reasons, start_chapter, end_chapter, patch_size,
+        patch_count,
     )
 
 
@@ -2271,8 +2323,9 @@ def preview_auto_build_ranges_plan(
     real_existing = list_patches(conn, book_id)
     lock_reasons = patch_lock_reasons(conn, book_id)
     virtual_existing: list = list(real_existing)
+    original_numbers = {patch.id: patch.patch_index for patch in real_existing}
     next_synthetic_id = min((patch.id for patch in real_existing), default=0) - 1
-    entries_by_index: dict[int, dict] = {}
+    entries_by_id: dict[int, dict] = {}
     range_results: list[dict] = []
     blocked_end: int | None = None
     blocked_patch_index: int | None = None
@@ -2299,25 +2352,37 @@ def preview_auto_build_ranges_plan(
                 size = int(raw_size)
             except (TypeError, ValueError):
                 raise ValueError("patch_size must be an integer") from None
+        raw_count = raw.get("patch_count")
+        if raw_count is None or str(raw_count).strip() == "":
+            count = None
+        else:
+            try:
+                count = int(raw_count)
+            except (TypeError, ValueError):
+                raise ValueError("patch_count must be an integer") from None
+            if count < 1:
+                raise ValueError("patch_count must be >= 1")
 
         start, end, size = _resolve_auto_build_range(conn, book_id, start, end, size)
         plan = _plan_auto_build_for(
-            conn, book_id, virtual_existing, lock_reasons, start, end, size
+            conn, book_id, virtual_existing, lock_reasons, start, end, size, count
         )
         if blocked_end is None and plan.get("blocked_end_chapter") is not None:
             blocked_end = plan["blocked_end_chapter"]
             blocked_patch_index = plan.get("blocked_patch_index")
 
-        replaced_indices = {item["patch_index"] for item in plan["replaced"]}
-        if replaced_indices:
-            virtual_existing = [
-                patch for patch in virtual_existing
-                if patch.patch_index not in replaced_indices
-            ]
-            for patch_index in replaced_indices:
-                entries_by_index.pop(patch_index, None)
+        in_range = [entry for entry in plan["patches"] if not entry["leftover"]]
+        replaced_ids = set(plan["replaced_ids"])
+        virtual_existing = [patch for patch in virtual_existing if patch.id not in replaced_ids]
+        for patch_id in replaced_ids:
+            entries_by_id.pop(patch_id, None)
+        for patch in virtual_existing:
+            if patch.id in plan["renumbered"]:
+                patch.patch_index = plan["renumbered"][patch.id]
+                if patch.id in entries_by_id:
+                    entries_by_id[patch.id]["patch_index"] = patch.patch_index
         for entry in plan["patches"]:
-            entries_by_index[entry["patch_index"]] = entry
+            entries_by_id[next_synthetic_id] = entry
             virtual_existing.append(
                 SimpleNamespace(
                     id=next_synthetic_id,
@@ -2346,7 +2411,11 @@ def preview_auto_build_ranges_plan(
                 "patch_size": size,
                 "effective_start": plan["effective_start"],
                 "effective_end": plan["effective_end"],
-                "planned_count": len(plan["patches"]),
+                "planned_count": len(in_range),
+                "chapter_counts": [entry["chapter_count"] for entry in in_range],
+                "first_patch": in_range[0] if in_range else None,
+                "last_patch": in_range[-1] if in_range else None,
+                "leftovers": [entry for entry in plan["patches"] if entry["leftover"]],
                 "replaced_count": len(plan["replaced"]),
                 "kept_locked": len(plan["kept"]),
                 "fully_locked": fully_locked,
@@ -2354,6 +2423,21 @@ def preview_auto_build_ranges_plan(
                 "blocked_patch_index": plan.get("blocked_patch_index"),
             }
         )
+
+    # A later range can renumber an earlier one's patches: read numbers only now.
+    def span(entry: dict) -> dict:
+        return {key: entry[key] for key in ("patch_index", "chapter_start", "chapter_end")}
+
+    for result in range_results:
+        for key in ("first_patch", "last_patch"):
+            result[key] = span(result[key]) if result[key] else None
+        result["leftovers"] = [span(entry) for entry in result["leftovers"]]
+
+    final_numbers = {patch.id: patch.patch_index for patch in virtual_existing}
+    renumbered_count = sum(
+        1 for patch_id, number in original_numbers.items()
+        if final_numbers.get(patch_id, number) != number
+    )
 
     locked_prefix = None
     if blocked_end is not None:
@@ -2380,8 +2464,9 @@ def preview_auto_build_ranges_plan(
     return {
         "ranges": range_results,
         "locked_prefix": locked_prefix,
+        "renumbered_count": renumbered_count,
         "patches": sorted(
-            entries_by_index.values(), key=lambda item: item["chapter_start"]
+            entries_by_id.values(), key=lambda item: item["chapter_start"]
         ),
         "blocked_end_chapter": blocked_end,
         "blocked_patch_index": blocked_patch_index,
@@ -2929,6 +3014,84 @@ def extend_patches(
     return [patch for patch in list_patches(conn, book_id) if patch.patch_index in created_indices]
 
 
+def _renumber_patches(
+    conn: sqlite3.Connection, book_id: int, patches: list[Patch], numbers: dict[int, int]
+) -> None:
+    """Give patches new numbers, moving the files that are named after the number.
+
+    Audio with its sidecars, the chunk folder and Vault thumbnails follow their
+    patch. Does not commit. Locked patches never get here, so there is no video.
+    """
+    from app.image_overlay import get_patch_vault_thumbnail_path
+
+    moving = [patch for patch in patches if patch.id in numbers]
+    if not moving:
+        return
+    stamp = datetime.now().strftime("%Y_%m_%d_%H%M%S")
+    files: list[tuple[Path, Path]] = []
+    columns: dict[int, dict[str, str]] = {}
+    for patch in moving:
+        new_index = numbers[patch.id]
+        old_audio = get_patch_audio_path(book_id, patch.patch_index)
+        new_audio = get_patch_audio_path(book_id, new_index)
+        for suffix in (".wav", ".timeline.json", ".ass"):
+            files.append((old_audio.with_suffix(suffix), new_audio.with_suffix(suffix)))
+        files.append((
+            get_patch_chunk_dir(book_id, patch.patch_index),
+            get_patch_chunk_dir(book_id, new_index),
+        ))
+        changed: dict[str, str] = {}
+        if patch.audio_path and os.path.abspath(patch.audio_path) == os.path.abspath(old_audio):
+            changed["audio_path"] = str(new_audio)
+        row = conn.execute(
+            "SELECT image_path, thumbnail_image_path FROM patch WHERE id = ?", (patch.id,)
+        ).fetchone()
+        prefix = f"vault_{patch.patch_index + 1:04d}_"
+        folder = get_patch_vault_thumbnail_path(book_id, new_index, Path("x")).parent
+        for old_file in folder.glob(prefix + "*.png"):
+            new_file = folder / f"vault_{new_index + 1:04d}_{old_file.name[len(prefix):]}"
+            files.append((old_file, new_file))
+            for column in ("image_path", "thumbnail_image_path"):
+                if row[column] and os.path.abspath(row[column]) == os.path.abspath(old_file):
+                    changed[column] = str(new_file)
+        columns[patch.id] = changed
+
+    # Two passes: patches swap numbers, so a target may still be another's source.
+    done: list[tuple[Path, Path]] = []
+
+    def rename(source: Path, target: Path) -> None:
+        source.rename(target)
+        done.append((source, target))
+
+    try:
+        staged = []
+        for source, target in files:
+            if source.exists():
+                temp = source.with_name(source.name + ".renumber")
+                rename(source, temp)
+                staged.append((temp, target))
+        for temp, target in staged:
+            if target.exists():  # left over from a patch that no longer exists
+                rename(target, target.with_name(f"{target.name}.orphan-{stamp}"))
+            rename(temp, target)
+    except OSError as exc:
+        for source, target in reversed(done):
+            target.rename(source)
+        raise ValueError(f"không đổi tên được file của patch (đang được dùng?): {exc}") from exc
+
+    now = _now()
+    conn.executemany(
+        "UPDATE patch SET patch_index = ? WHERE id = ?",
+        [(-1 - patch.id, patch.id) for patch in moving],
+    )
+    for patch in moving:
+        values = {"patch_index": numbers[patch.id], "updated_at": now, **columns[patch.id]}
+        conn.execute(
+            f"UPDATE patch SET {', '.join(f'{key} = ?' for key in values)} WHERE id = ?",
+            [*values.values(), patch.id],
+        )
+
+
 def auto_build_patches(
     conn: sqlite3.Connection,
     book_id: int,
@@ -2936,6 +3099,7 @@ def auto_build_patches(
     end_chapter: int | None = None,
     patch_size: int | None = None,
     force_rebuild: bool = False,
+    patch_count: int | None = None,
 ) -> list[Patch]:
     """Safely build/regroup patches in a chapter range.
 
@@ -2944,7 +3108,9 @@ def auto_build_patches(
     untouched. This makes range-specific patch sizes safe (e.g. chapters 1–200 at
     10 chapters/patch and 201+ at 50 chapters/patch).
     """
-    plan = preview_auto_build_plan(conn, book_id, start_chapter, end_chapter, patch_size)
+    plan = preview_auto_build_plan(
+        conn, book_id, start_chapter, end_chapter, patch_size, patch_count
+    )
     existing = list_patches(conn, book_id)
     replaced_ids = set(plan.get("replaced_ids", []))
     if not plan["patches"] and not replaced_ids:
@@ -2955,6 +3121,18 @@ def auto_build_patches(
             continue
         _cleanup_replaced_patch(conn, patch)
         conn.execute("DELETE FROM patch WHERE id = ?", (patch.id,))
+
+    survivors = [patch for patch in existing if patch.id not in replaced_ids]
+    _renumber_patches(conn, book_id, survivors, plan["renumbered"])
+    # The thumbnail cache is named by number: drop it wherever the owner changed.
+    from app.image_overlay import get_patch_overlay_path
+
+    stale = {entry["patch_index"] for entry in plan["patches"]}
+    for patch in survivors:
+        if patch.id in plan["renumbered"]:
+            stale |= {patch.patch_index, plan["renumbered"][patch.id]}
+    for patch_index in stale:
+        get_patch_overlay_path(book_id, patch_index).unlink(missing_ok=True)
 
     now = _now()
     _insert_planned_patches(conn, book_id, plan["patches"], now)

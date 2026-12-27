@@ -436,7 +436,7 @@ export function VaultThumbsPanel({ bookId, onMessage }: {
   const [videos, setVideos] = useState<VaultVideo[]>([]);
   const [onlyMissing, setOnlyMissing] = useState(true);
   const [includeUploaded, setIncludeUploaded] = useState(true);
-  const [pushYoutube, setPushYoutube] = useState(true);
+  const [pushYoutube, setPushYoutube] = useState(false);
   const [busy, setBusy] = useState<string>("");
   const [filter, setFilter] = useState<"all" | "missing" | "pending" | "published">("all");
   const [epQuery, setEpQuery] = useState("");

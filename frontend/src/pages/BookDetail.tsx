@@ -450,7 +450,7 @@ const REMAP_STATUS_CLASS: Record<YoutubeRemapItem["status"], string> = {
 };
 
 const REMAP_MATCH_LABEL: Record<string, string> = {
-  episode: "số tập",
+  episode: "số đầu tiên trong tiêu đề",
   chapter: "khoảng chương",
   legacy_link: "link video cũ",
   source: "nguồn render",
@@ -464,11 +464,10 @@ const REMAP_REASON_LABEL: Record<string, string> = {
 const REMAP_UNRESOLVED_LABEL: Record<string, string> = {
   missing_title: "thiếu tiêu đề",
   book_has_no_patches: "sách chưa có patch",
-  no_episode_or_chapter: "không thấy số tập/khoảng chương",
-  episode_missing: "không có tập tương ứng",
+  no_episode_or_chapter: "tiêu đề không có số",
+  episode_missing: "không có patch mang số này",
   chapter_ambiguous: "khoảng chương trùng nhiều patch",
   chapter_out_of_range: "khoảng chương ngoài phạm vi",
-  multiple_episodes: "nhiều số tập",
   already_linked_other_patch: "video đã gắn patch khác",
   youtube_id_other_book: "YouTube ID thuộc sách khác",
   conflicting_patches: "cùng YouTube ID khớp nhiều patch",
@@ -540,8 +539,9 @@ function YoutubeRemapDialog({
         <DialogHeader>
           <DialogTitle>Mapping lại URL video YouTube theo tên video</DialogTitle>
           <DialogDescription>
-            Dò tiêu đề video đã upload (và video cũ trong bảng videos) để gắn lại đúng patch theo khoảng chương hoặc số
-            tập. Không gọi YouTube API; chỉ cập nhật liên kết trong DB.
+            Lấy số đầu tiên trong tiêu đề video (không tính số trong tên sách) làm số patch: “PHẦN 27” gắn vào patch #27.
+            Nếu số đầu tiên viết là “Chương 27” thì dò theo khoảng chương. Không gọi YouTube API; chỉ cập nhật liên kết
+            trong DB.
           </DialogDescription>
         </DialogHeader>
 
@@ -1295,7 +1295,6 @@ export function BookDetail() {
       </div>
     );
 
-  const chapterMax = Math.max(0, data.chapters.length - 1);
   const hasBookSource = Boolean(data.book.epub_path);
   const selectionLabel = selectedIds.length ? `${selectedIds.length} patch đã chọn` : "Toàn bộ patch";
 
@@ -1508,7 +1507,7 @@ export function BookDetail() {
       {tab === "build" && (
         <BuildPanel
           bookId={bookId}
-          chapterMax={chapterMax}
+          chapters={data.chapters}
           defaultPatchSize={data.book.patch_size}
           failedCount={stats.failed}
           onMessage={showToast}

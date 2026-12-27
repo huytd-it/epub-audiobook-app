@@ -65,6 +65,33 @@ def test_auto_build_cleans_existing_chunk_directories(conn):
     assert backups[0].read_bytes() == b"existing merged audio"
 
 
+@pytest.mark.parametrize("count, sizes", [(1, [11]), (3, [4, 4, 3]), (4, [3, 3, 3, 2]), (11, [1] * 11)])
+def test_patch_count_splits_range_evenly(conn, count, sizes):
+    book_id = _seed(conn, 11, 5)
+    patches = repository.auto_build_patches(conn, book_id, start_chapter=0, patch_count=count)
+    assert [p.chapter_end - p.chapter_start + 1 for p in patches] == sizes
+    assert {p.patch_size for p in patches} == {sizes[0]}
+
+
+def test_patch_count_larger_than_range_is_rejected(conn):
+    book_id = _seed(conn, 5, 5)
+    with pytest.raises(ValueError):
+        repository.auto_build_patches(conn, book_id, start_chapter=0, patch_count=6)
+
+
+def test_patch_count_in_ranges_preview(conn):
+    book_id = _seed(conn, 20, 10)
+    plan = repository.preview_auto_build_ranges_plan(
+        conn,
+        book_id,
+        [
+            {"start_chapter": "0", "end_chapter": "9", "patch_count": "3"},
+            {"start_chapter": "10", "end_chapter": "", "patch_size": "4"},
+        ],
+    )
+    assert [r["chapter_counts"] for r in plan["ranges"]] == [[4, 3, 3], [4, 4, 2]]
+
+
 def test_default_end_uses_max(conn):
     book_id = _seed(conn, 7, 5)
     patches = repository.auto_build_patches(conn, book_id, start_chapter=3)
@@ -138,3 +165,103 @@ def test_explicit_end_and_patch_size(conn):
     assert patches[1].chapter_end == 9
     assert patches[2].chapter_start == 10
     assert patches[2].chapter_end == 11
+
+
+def test_range_cutting_a_patch_stays_exact_and_keeps_the_rest(conn):
+    book_id = _seed(conn, 30, 10)
+    repository.auto_build_patches(conn, book_id, start_chapter=0)
+
+    patches = repository.auto_build_patches(
+        conn, book_id, start_chapter=0, end_chapter=23, patch_count=6
+    )
+
+    ranges = sorted((p.chapter_start, p.chapter_end) for p in patches)
+    assert ranges == [(0, 3), (4, 7), (8, 11), (12, 15), (16, 19), (20, 23), (24, 29)]
+
+
+def test_ranges_preview_reports_first_and_last_patch(conn):
+    book_id = _seed(conn, 30, 10)
+    repository.auto_build_patches(conn, book_id, start_chapter=0)
+
+    plan = repository.preview_auto_build_ranges_plan(
+        conn, book_id, [{"start_chapter": "0", "end_chapter": "23", "patch_count": "3"}]
+    )
+
+    result = plan["ranges"][0]
+    assert result["first_patch"] == {"patch_index": 0, "chapter_start": 0, "chapter_end": 7}
+    assert result["last_patch"] == {"patch_index": 2, "chapter_start": 16, "chapter_end": 23}
+    assert [p["chapter_start"] for p in result["leftovers"]] == [24]
+
+
+def _by_chapter(conn, book_id):
+    return sorted(repository.list_patches(conn, book_id), key=lambda p: p.chapter_start)
+
+
+def test_patch_numbers_follow_chapter_order_across_ranges(conn):
+    book_id = _seed(conn, 100, 10)
+    repository.auto_build_patches(conn, book_id, start_chapter=0)
+    ranges = [
+        {"start_chapter": "0", "end_chapter": "44", "patch_count": "8"},
+        {"start_chapter": "45", "end_chapter": "51"},
+        {"start_chapter": "52", "end_chapter": ""},
+    ]
+
+    preview = repository.preview_auto_build_ranges_plan(conn, book_id, ranges)
+    for item in ranges:
+        repository.auto_build_patches(
+            conn, book_id, int(item["start_chapter"]),
+            int(item["end_chapter"]) if item["end_chapter"] else None,
+            patch_count=int(item["patch_count"]) if "patch_count" in item else None,
+        )
+
+    patches = _by_chapter(conn, book_id)
+    assert [p.patch_index for p in patches] == list(range(len(patches)))
+    assert [(p["patch_index"], p["chapter_start"]) for p in preview["patches"]] == [
+        (p.patch_index, p.chapter_start) for p in patches
+    ]
+    assert preview["ranges"][1]["first_patch"]["patch_index"] == 8
+
+
+def test_renumbering_moves_audio_with_its_patch(conn):
+    book_id = _seed(conn, 30, 10)
+    patches = repository.auto_build_patches(conn, book_id, start_chapter=0)
+    for patch in patches[1:]:
+        audio = repository.get_patch_audio_path(book_id, patch.patch_index)
+        audio.parent.mkdir(parents=True, exist_ok=True)
+        audio.write_text(f"audio {patch.id}")
+        audio.with_suffix(".timeline.json").write_text(f"timeline {patch.id}")
+        chunks = repository.get_patch_chunk_dir(book_id, patch.patch_index)
+        chunks.mkdir()
+        (chunks / "chunk_000.wav").write_text(f"chunk {patch.id}")
+        conn.execute(
+            "UPDATE patch SET audio_path = ?, status = 'done' WHERE id = ?", (str(audio), patch.id)
+        )
+    conn.commit()
+
+    repository.auto_build_patches(conn, book_id, start_chapter=0, end_chapter=9, patch_count=3)
+
+    after = _by_chapter(conn, book_id)
+    assert [p.patch_index for p in after] == [0, 1, 2, 3, 4]
+    for before, patch in zip(patches[1:], after[3:]):
+        assert patch.id == before.id
+        audio = repository.get_patch_audio_path(book_id, patch.patch_index)
+        assert patch.audio_path == str(audio)
+        assert audio.read_text() == f"audio {patch.id}"
+        assert audio.with_suffix(".timeline.json").read_text() == f"timeline {patch.id}"
+        chunk = repository.get_patch_chunk_dir(book_id, patch.patch_index) / "chunk_000.wav"
+        assert chunk.read_text() == f"chunk {patch.id}"
+
+
+def test_locked_patches_keep_their_numbers(conn):
+    book_id = _seed(conn, 40, 10)
+    patches = repository.auto_build_patches(conn, book_id, start_chapter=0)
+    video = repository.get_patch_video_path(book_id, patches[0].patch_index)
+    video.parent.mkdir(parents=True, exist_ok=True)
+    video.write_bytes(b"video")
+
+    repository.auto_build_patches(conn, book_id, start_chapter=10, end_chapter=19, patch_count=3)
+
+    after = _by_chapter(conn, book_id)
+    assert after[0].id == patches[0].id
+    assert [p.patch_index for p in after] == [0, 1, 2, 3, 4, 5]
+    assert video.read_bytes() == b"video"

@@ -794,13 +794,16 @@ def auto_build_range_check(
     start_chapter: int = 0,
     end_chapter: int | None = None,
     patch_size: int | None = None,
+    patch_count: int | None = None,
 ):
     """Cảnh báo khoảng chương ngay ở bước xem trước, trước khi patch được tạo."""
     with locked_conn(request) as conn:
         _require_book(conn, book_id)
         repository.backfill_chapter_metadata(conn, book_id)
         try:
-            plan = repository.preview_auto_build_plan(conn, book_id, start_chapter, end_chapter, patch_size)
+            plan = repository.preview_auto_build_plan(
+                conn, book_id, start_chapter, end_chapter, patch_size, patch_count
+            )
         except ValueError as error:
             raise HTTPException(status_code=400, detail=str(error))
 

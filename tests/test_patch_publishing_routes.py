@@ -535,3 +535,32 @@ def test_youtube_remap_backfills_rendered_thumbnail_for_vault_push(tmp_path, mon
     by_id = {row["id"]: row for row in overview["patches"]}
     assert by_id[patch_existing]["uploaded"] is True and by_id[patch_existing]["needs_push"] is True
     assert by_id[patch_new]["uploaded"] is True and by_id[patch_new]["needs_push"] is True
+
+
+@pytest.mark.parametrize("title, book_title, expected", [
+    ("Sách Thử - PHẦN 27 | tag 2025", "Sách Thử", ("episode", 27, 27)),
+    ("Tập 97 - Sách Thử - Chương 961-970 | tag", "Sách Thử", ("episode", 97, 97)),
+    ("27. Sách Thử", "Sách Thử", ("episode", 27, 27)),
+    ("Sách Thử - Chương 11-20 - Tập 2", "Sách Thử", ("chapter", 11, 20)),
+    ("1984 - PHẦN 3", "1984", ("episode", 3, 3)),
+    ("Sách Thử - video linh tinh", "Sách Thử", None),
+])
+def test_youtube_remap_reads_the_first_number_of_the_title(title, book_title, expected):
+    from app.youtube_patch_remap import _parse_title_number
+
+    assert _parse_title_number(title, book_title) == expected
+
+
+def test_youtube_remap_first_number_wins_over_chapter_range(tmp_path):
+    conn, client = _client(tmp_path)
+    book_id, _ = _seed(conn)
+    _set_book_title(conn, book_id, "Sách Thử")
+    _add_patch(conn, book_id, 1, 11, 20)
+    patch_three = _add_patch(conn, book_id, 2, 21, 30)
+    _add_upload(conn, "yt3", "Tập 3 - Sách Thử - Chương 11-20")
+    _add_upload(conn, "yt9", "Sách Thử - PHẦN 9")
+
+    body = client.post(f"/books/{book_id}/patches/youtube-remap", json={"dry_run": True}).json()
+
+    assert [(item["patch_id"], item["match"]) for item in body["items"]] == [(patch_three, "episode")]
+    assert body["unresolved"][0]["reason"] == "episode_missing"

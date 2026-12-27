@@ -10,10 +10,11 @@ Cách dò tên video:
 - Chuẩn hoá tên sách (bỏ dấu tiếng Việt, không phân biệt hoa thường, bỏ dấu
   câu) và so khớp chính xác; nếu không có thì so khớp token (ít nhất 2 từ và
   >= 60% token của tên sách).
-- Khoảng chương `Chương a-b` (hoặc `Chương a`) được ưu tiên trước: chọn patch
-  có `chapter_no_start/chapter_no_end` bao trọn khoảng đó, nếu nhiều patch cũ
-  chồng nhau thì chọn khoảng hẹp nhất. Sau đó mới tới số tập `PHẦN n / Tập n /
-  EP n` -> `patch_index = n - 1`.
+- Số đầu tiên trong tiêu đề (không tính số nằm trong tên sách) là số patch:
+  `patch_index = n - 1`. Các số phía sau, kể cả `Chương a-b`, bị bỏ qua.
+- Riêng khi số đầu tiên được viết là `Chương a` / `Chương a-b` thì đó là số
+  chương: chọn patch có `chapter_no_start/chapter_no_end` bao trọn khoảng đó,
+  nếu nhiều patch chồng nhau thì chọn khoảng hẹp nhất.
 - Video cũ có `patch_id` thuộc sách thì dùng liên kết trực tiếp; nếu không có
   thì dò theo tên video.
 """
@@ -33,10 +34,6 @@ from app.youtube_metadata import resolve_patch_chapter_range
 
 logger = logging.getLogger(__name__)
 
-_EPISODE_RE = re.compile(
-    r"\b(?:phan|tap|episode|ep)\s*[.:#\-]?\s*(\d+)\b",
-    re.IGNORECASE,
-)
 _CHAPTER_RE = re.compile(
     r"\b(?:chuong|chapter)\s*(\d+)(?:\s*(?:-|–|—|~|den|toi)\s*(\d+))?\b",
     re.IGNORECASE,
@@ -110,24 +107,26 @@ def _detect_book(books: list[dict], title: str) -> tuple[dict | None, str]:
     return ranked[0][2], "tokens"
 
 
-def _parse_episode(title: str) -> tuple[int | None, str | None]:
-    matches = {int(match.group(1)) for match in _EPISODE_RE.finditer(_fold(title))}
-    if not matches:
-        return None, "no_episode"
-    if len(matches) > 1:
-        return None, "multiple_episodes"
-    return next(iter(matches)), None
+def _parse_title_number(title: str, book_title: str = "") -> tuple[str, int, int] | None:
+    """Số đầu tiên trong tiêu đề, bỏ qua số thuộc tên sách.
 
-
-def _parse_chapter_range(title: str) -> tuple[int, int] | None:
-    match = _CHAPTER_RE.search(_fold(title))
-    if not match:
+    Trả về ``("episode", n, n)``, hoặc ``("chapter", a, b)`` khi số đó được viết là
+    "Chương a" / "Chương a-b"; None khi tiêu đề không có số.
+    """
+    text = _fold(title)
+    name = _fold(book_title).strip()
+    if name:
+        text = text.replace(name, " ", 1)
+    number = re.search(r"\d+", text)
+    if not number:
         return None
-    start = int(match.group(1))
-    end = int(match.group(2) or start)
-    if end < start:
-        start, end = end, start
-    return start, end
+    chapter = _CHAPTER_RE.search(text)
+    if chapter and chapter.start(1) == number.start():
+        start = int(chapter.group(1))
+        end = int(chapter.group(2) or start)
+        return "chapter", min(start, end), max(start, end)
+    value = int(number.group())
+    return "episode", value, value
 
 
 def _patch_range(patch: dict) -> tuple[int, int] | None:
@@ -177,27 +176,18 @@ def _detect_patch(
     patches_by_index: dict[int, dict],
     patch_ranges: list[tuple[dict, int, int]],
     title: str,
+    book_title: str = "",
 ) -> tuple[dict | None, str]:
     if not patches_by_index:
         return None, "book_has_no_patches"
-    chapter_range = _parse_chapter_range(title)
-    chapter_reason = None
-    if chapter_range:
-        patch, reason = _match_chapter(patch_ranges, *chapter_range)
-        if patch is not None:
-            return patch, "chapter"
-        chapter_reason = reason
-    episode, episode_error = _parse_episode(title)
-    if episode is not None:
-        patch = patches_by_index.get(episode - 1)
-        if patch is not None:
-            return patch, "episode"
-        return None, "episode_missing"
-    if chapter_reason in {"chapter_ambiguous", "chapter_out_of_range"}:
-        return None, chapter_reason
-    if episode_error == "multiple_episodes":
-        return None, "multiple_episodes"
-    return None, "no_episode_or_chapter"
+    found = _parse_title_number(title, book_title)
+    if found is None:
+        return None, "no_episode_or_chapter"
+    kind, start, end = found
+    if kind == "chapter":
+        return _match_chapter(patch_ranges, start, end)
+    patch = patches_by_index.get(start - 1)
+    return (patch, "episode") if patch is not None else (None, "episode_missing")
 
 
 def _timestamp(value) -> float:
@@ -403,7 +393,7 @@ def _build_plan(conn: sqlite3.Connection, book, book_id: int) -> dict:
             if int(detected_book["id"]) != book_id:
                 claimed_by_other_book.add(yt_id)
                 continue
-            patch, match = _detect_patch(patches_by_index, patch_ranges, title)
+            patch, match = _detect_patch(patches_by_index, patch_ranges, title, book.title)
             if patch is None:
                 source_patch = patches_by_id.get(upload.get("render_source_id")) if upload.get("render_source_id") else None
                 if source_patch is not None:
@@ -474,7 +464,7 @@ def _build_plan(conn: sqlite3.Connection, book, book_id: int) -> dict:
                 if detected_book is not None:
                     if int(detected_book["id"]) != book_id:
                         continue
-                    patch, match = _detect_patch(patches_by_index, patch_ranges, title)
+                    patch, match = _detect_patch(patches_by_index, patch_ranges, title, book.title)
                     if patch is None:
                         _add_unresolved(
                             "legacy", video_id=legacy["id"], title=title,
@@ -482,7 +472,7 @@ def _build_plan(conn: sqlite3.Connection, book, book_id: int) -> dict:
                         )
                         continue
                 elif legacy.get("book_id") is not None and int(legacy["book_id"]) == book_id:
-                    patch, match = _detect_patch(patches_by_index, patch_ranges, title)
+                    patch, match = _detect_patch(patches_by_index, patch_ranges, title, book.title)
                     if patch is None:
                         _add_unresolved(
                             "legacy", video_id=legacy["id"], title=title,

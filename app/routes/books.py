@@ -1822,9 +1822,21 @@ async def auto_build_patches_batch(request: Request, book_id: int):
                     raise HTTPException(
                         status_code=400, detail=f"Range #{index + 1}: patch_size must be an integer"
                     ) from None
+            raw_count = raw.get("patch_count")
+            if raw_count is None or str(raw_count).strip() == "":
+                count = None
+            else:
+                try:
+                    count = int(raw_count)
+                except (TypeError, ValueError):
+                    raise HTTPException(
+                        status_code=400, detail=f"Range #{index + 1}: patch_count must be an integer"
+                    ) from None
             try:
-                plan = repository.preview_auto_build_plan(conn, book_id, start, end, size)
-                patches = repository.auto_build_patches(conn, book_id, start, end, size)
+                plan = repository.preview_auto_build_plan(conn, book_id, start, end, size, count)
+                patches = repository.auto_build_patches(
+                    conn, book_id, start, end, size, patch_count=count
+                )
             except ValueError as exc:
                 raise HTTPException(
                     status_code=400, detail=f"Range #{index + 1}: {exc}"

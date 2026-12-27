@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import {
   AlertTriangle,
@@ -15,7 +15,7 @@ import {
   Upload,
   XCircle,
 } from "lucide-react";
-import { api, post, postForm, postJson, InboxProcessResult, InboxStatus } from "@/api";
+import { api, post, postForm, postJson, Chapter, InboxProcessResult, InboxStatus } from "@/api";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader } from "@/components/ui/card";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
@@ -30,8 +30,13 @@ import {
   PUBLISH_STATUS_LABEL,
 } from "./types";
 import { CheckField, SectionHead, fieldClass } from "./parts";
+import { Numbering, numberBounds, rangeLabel, resolveRange } from "./chapterRange";
 
-type BuildRangeDraft = { id: number; start: string; end: string; patchSize: string };
+/** Nhập liệu của một range. `start`/`end` theo cách đánh số đang chọn;
+ * `value` là số chương/patch hoặc số patch, tùy `mode`. */
+type BuildRangeDraft = { id: number; start: string; end: string; mode: "size" | "count"; value: string };
+
+type PatchSpan = { patch_index: number; chapter_start: number; chapter_end: number };
 
 type BuildRangePreview = {
   index: number;
@@ -41,6 +46,11 @@ type BuildRangePreview = {
   effective_start: number;
   effective_end: number;
   planned_count: number;
+  chapter_counts: number[];
+  first_patch: PatchSpan | null;
+  last_patch: PatchSpan | null;
+  /** Phần patch cũ nằm ngoài range. */
+  leftovers: PatchSpan[];
   replaced_count: number;
   kept_locked: number;
   fully_locked: boolean;
@@ -58,9 +68,37 @@ type BuildBatchPreview = {
   patches: PlannedPatch[];
   blocked_end_chapter: number | null;
   blocked_patch_index: number | null;
+  /** Patch giữ nguyên nội dung nhưng đổi số để số patch theo thứ tự chương. */
+  renumbered_count: number;
 };
 
 type EstimatedPatch = PatchDurationEstimate & { patch_index: number };
+
+/** Lỗi ô chia patch của một range, chặn trước khi gọi backend. */
+function valueError(range: BuildRangeDraft) {
+  const value = Number(range.value || 1);
+  if (!Number.isInteger(value) || value < 1) {
+    return `${range.mode === "count" ? "Số patch" : "Chương / patch"} phải là số nguyên từ 1.`;
+  }
+  if (range.mode === "count" && !range.value) return "Nhập số patch cần chia.";
+  return "";
+}
+
+/** "10 chương/patch, patch cuối 4" hoặc "3 patch × 4 chương + 1 patch × 3 chương". */
+function describeSizes(counts: number[]) {
+  const groups: { size: number; patches: number }[] = [];
+  for (const size of counts) {
+    const last = groups[groups.length - 1];
+    if (last?.size === size) last.patches++;
+    else groups.push({ size, patches: 1 });
+  }
+  if (!groups.length) return "";
+  if (groups.length === 1) return `${groups[0].size} chương/patch`;
+  if (groups.length === 2 && groups[1].patches === 1) {
+    return `${groups[0].size} chương/patch, patch cuối ${groups[1].size} chương`;
+  }
+  return groups.map((group) => `${group.patches} patch × ${group.size} chương`).join(" + ");
+}
 
 function formatEstimate(seconds: number) {
   const minutes = Math.round(seconds / 60);
@@ -233,7 +271,7 @@ export function InboxReportList({ report }: { report?: InboxProcessResult }) {
 
 export function BuildPanel({
   bookId,
-  chapterMax,
+  chapters,
   defaultPatchSize,
   failedCount,
   onMessage,
@@ -241,7 +279,7 @@ export function BuildPanel({
   onBusyChange,
 }: {
   bookId: string;
-  chapterMax: number;
+  chapters: Chapter[];
   defaultPatchSize?: number;
   failedCount: number;
   onMessage: (message: string) => void;
@@ -249,8 +287,12 @@ export function BuildPanel({
   onBusyChange: (busy: boolean) => void;
 }) {
   const [ranges, setRanges] = useState<BuildRangeDraft[]>([
-    { id: 1, start: "0", end: "", patchSize: "" },
+    { id: 1, start: "", end: "", mode: "size", value: "" },
   ]);
+  // Chỉ tự tính kế hoạch sau khi người dùng đụng vào form.
+  const [touched, setTouched] = useState(false);
+  const [previewError, setPreviewError] = useState("");
+  const previewRequest = useRef(0);
   const [batchPreview, setBatchPreview] = useState<BuildBatchPreview>();
   const [rangeChecks, setRangeChecks] = useState<PlannedRangeCheck[]>([]);
   const [building, setBuilding] = useState(false);
@@ -450,65 +492,93 @@ export function BuildPanel({
     });
   };
 
-  const updateRange = (
-    id: number,
-    patch: Partial<Pick<BuildRangeDraft, "start" | "end" | "patchSize">>
-  ) => setRanges((current) => current.map((range) => (range.id === id ? { ...range, ...patch } : range)));
+  const updateRange = (id: number, patch: Partial<Omit<BuildRangeDraft, "id">>) => {
+    setTouched(true);
+    setRanges((current) => current.map((range) => (range.id === id ? { ...range, ...patch } : range)));
+  };
 
-  const addRange = () =>
+  const addRange = () => {
+    setTouched(true);
     setRanges((current) => {
       const last = current[current.length - 1];
-      const nextStart = last?.end?.trim() ? String(Number(last.end) + 1) : "";
-      return [...current, { id: (last?.id ?? 0) + 1, start: nextStart, end: "", patchSize: "" }];
+      const nextStart = last?.end ? String(Number(last.end) + 1) : "";
+      return [...current, { id: (last?.id ?? 0) + 1, start: nextStart, end: "", mode: "size", value: "" }];
     });
+  };
 
-  const removeRange = (id: number) =>
+  const removeRange = (id: number) => {
+    setTouched(true);
     setRanges((current) => (current.length > 1 ? current.filter((range) => range.id !== id) : current));
+  };
+
+  const chapterMax = Math.max(0, chapters.length - 1);
+  const hasNumbers = chapters.some((chapter) => !chapter.is_excluded && chapter.chapter_no != null);
+  const [preferredNumbering, setNumbering] = useState<Numbering>("real");
+  const numbering: Numbering = hasNumbers ? preferredNumbering : "order";
+  const bounds = numberBounds(chapters, numbering);
+  const resolved = ranges.map((range) => resolveRange(chapters, numbering, range.start, range.end));
+  const inputErrors = ranges.map((range, index) => resolved[index].error || valueError(range));
+  const inputsValid = inputErrors.every((error) => !error);
+  /** "#24 (chương 231–235)" — số patch trùng với cột # ở tab Patches. */
+  const patchText = (patch: PatchSpan) =>
+    `#${patch.patch_index + 1} (${numbering === "real" ? "chương" : "mục"} ${rangeLabel(
+      chapters,
+      numbering,
+      patch.chapter_start,
+      patch.chapter_end
+    )})`;
+
+  /** Đổi cách đánh số thì các số đã gõ không còn cùng nghĩa. */
+  const changeNumbering = (next: Numbering) => {
+    setNumbering(next);
+    setRanges((current) => current.map((range) => ({ ...range, start: "", end: "" })));
+  };
 
   const rangesPayload = () =>
-    ranges.map((range) => ({
-      start_chapter: range.start.trim(),
-      end_chapter: range.end.trim(),
-      patch_size: range.patchSize.trim(),
-    }));
+    ranges.map((range, index) => {
+      const target = resolved[index];
+      return {
+        // Backend nhận chapter_index (từ 0).
+        start_chapter: target.error === undefined ? String(target.start) : "",
+        end_chapter: target.error === undefined ? String(target.end) : "",
+        patch_size: range.mode === "size" ? range.value : "",
+        patch_count: range.mode === "count" ? range.value : "",
+      };
+    });
 
-  const rangeQuery = (range: BuildRangeDraft) => {
-    const query = new URLSearchParams({ start_chapter: range.start });
-    if (range.end.trim()) query.set("end_chapter", range.end.trim());
-    if (range.patchSize.trim()) query.set("patch_size", range.patchSize.trim());
-    return query.toString();
-  };
-
-  const preview = async () => {
+  const preview = async (request: number) => {
     try {
       // Xem trước toàn bộ range theo đúng thứ tự áp dụng, kèm soát khoảng chương.
+      const payload = rangesPayload();
       const [result, checks] = await Promise.all([
-        postJson<BuildBatchPreview>(`/books/${bookId}/patches/auto-build/batch-preview`, {
-          ranges: rangesPayload(),
-        }),
+        postJson<BuildBatchPreview>(`/books/${bookId}/patches/auto-build/batch-preview`, { ranges: payload }),
         Promise.all(
-          ranges.map((range) =>
-            api<PlannedRangeCheck>(`/books/${bookId}/patches/auto-build/range-check?${rangeQuery(range)}`).catch(
+          payload.map((range) => {
+            const query = new URLSearchParams(Object.entries(range).filter(([, value]) => value));
+            return api<PlannedRangeCheck>(`/books/${bookId}/patches/auto-build/range-check?${query}`).catch(
               () => undefined
-            )
-          )
+            );
+          })
         ),
       ]);
+      if (request !== previewRequest.current) return;
       setBatchPreview(result);
       setRangeChecks(checks.filter((check): check is PlannedRangeCheck => Boolean(check)));
-      if (!result.patches.length && !result.ranges.some((range) => range.planned_count > 0)) {
-        onMessage(
-          result.locked_prefix
-            ? "Các range này nằm trong vùng khóa (có video) — được giữ nguyên, không có gì để dựng lại."
-            : "Không có chương nào khớp các range đã chọn."
-        );
-      }
     } catch (error) {
-      onMessage(errorText(error));
-      setBatchPreview(undefined);
-      setRangeChecks([]);
+      if (request === previewRequest.current) setPreviewError(errorText(error));
     }
   };
+
+  // Gõ xong một nhịp là tính lại; câu trả lời của lần nhập cũ bị bỏ.
+  useEffect(() => {
+    const request = ++previewRequest.current;
+    setBatchPreview(undefined);
+    setRangeChecks([]);
+    setPreviewError("");
+    if (!touched || !inputsValid) return;
+    const timer = window.setTimeout(() => void preview(request), 400);
+    return () => window.clearTimeout(timer);
+  }, [bookId, ranges, numbering, chapters.length, touched, inputsValid]);
 
   const build = async () => {
     setBuilding(true);
@@ -532,12 +602,14 @@ export function BuildPanel({
       }>(`/books/${bookId}/patches/auto-build-batch`, {
         ranges: rangesPayload(),
       });
+      setTouched(false);
       setBatchPreview(undefined);
       setRangeChecks([]);
       const blockedPatchIndex = result.results.find((item) => item.blocked_patch_index != null)?.blocked_patch_index;
       const notes = [
         result.created ? `tạo ${result.created} patch` : "",
         result.replaced ? `thay thế ${result.replaced} patch cũ chưa khóa` : "",
+        plan.renumbered_count ? `đánh số lại ${plan.renumbered_count} patch` : "",
         result.kept_locked
           ? blockedPatchIndex != null
             ? `giữ nguyên ${result.kept_locked} patch trong vùng khóa tới patch #${blockedPatchIndex + 1} có video`
@@ -601,7 +673,7 @@ export function BuildPanel({
   const previewHasError = rangeChecks.some((check) => check.has_error);
 
   const headerClass = "border-b border-border bg-muted/20 px-4 py-3";
-  const rangeGrid = "grid grid-cols-[1.75rem_repeat(3,minmax(0,1fr))_2rem] items-center gap-2";
+  const rangeGrid = "grid grid-cols-[1.75rem_repeat(4,minmax(0,1fr))_2rem] items-center gap-2";
   const autoSize = `Tự động (${defaultPatchSize ?? 10})`;
   const needsFile = updateSource === "upload" && !updateFile;
 
@@ -622,62 +694,148 @@ export function BuildPanel({
 
         <CardContent className="space-y-3 p-4">
           <div className="space-y-1.5">
+            {hasNumbers ? (
+              <label className="flex items-center gap-2 pb-1 text-[11px] text-muted-foreground">
+                Nhập theo
+                <select
+                  className={cn(fieldClass, "w-auto")}
+                  value={numbering}
+                  onChange={(event) => changeNumbering(event.target.value as Numbering)}
+                >
+                  <option value="real">Số chương thật (trong tiêu đề)</option>
+                  <option value="order">Thứ tự mục lục</option>
+                </select>
+              </label>
+            ) : (
+              <div className="pb-1 text-[11px] text-amber-700">
+                Không đọc được số chương trong tiêu đề — đang nhập theo thứ tự mục lục.
+              </div>
+            )}
             <div className={cn(rangeGrid, "text-[11px] font-medium text-muted-foreground")}>
               <span />
-              <span>Từ chương (0–{chapterMax})</span>
+              <span>
+                Từ chương ({bounds.min}–{bounds.max})
+              </span>
               <span>Tới chương</span>
-              <span>Chương / patch</span>
+              <span>Chia theo</span>
+              <span>Giá trị</span>
               <span />
             </div>
-            {ranges.map((range, index) => (
-              <div key={range.id} className={rangeGrid}>
-                <span className="text-center font-mono text-[11px] text-muted-foreground">#{index + 1}</span>
-                <input
-                  className={fieldClass}
-                  type="number"
-                  min="0"
-                  max={chapterMax}
-                  placeholder="0"
-                  aria-label={`Từ chương · range ${index + 1}`}
-                  value={range.start}
-                  onChange={(event) => updateRange(range.id, { start: event.target.value })}
-                />
-                <input
-                  className={fieldClass}
-                  type="number"
-                  min="0"
-                  max={chapterMax}
-                  placeholder={String(chapterMax)}
-                  aria-label={`Tới chương · range ${index + 1}`}
-                  value={range.end}
-                  onChange={(event) => updateRange(range.id, { end: event.target.value })}
-                />
-                <input
-                  className={fieldClass}
-                  type="number"
-                  min="1"
-                  placeholder={autoSize}
-                  aria-label={`Chương / patch · range ${index + 1}`}
-                  value={range.patchSize}
-                  onChange={(event) => updateRange(range.id, { patchSize: event.target.value })}
-                />
-                {ranges.length > 1 ? (
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="icon"
-                    className="h-8 w-8 text-muted-foreground hover:text-destructive"
-                    title="Xóa range"
-                    aria-label={`Xóa range ${index + 1}`}
-                    onClick={() => removeRange(range.id)}
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                  </Button>
-                ) : (
-                  <span />
-                )}
-              </div>
-            ))}
+            {ranges.map((range, index) => {
+              const planned = batchPreview?.ranges[index];
+              const target = resolved[index];
+              const widened =
+                planned &&
+                !planned.fully_locked &&
+                target.error === undefined &&
+                (planned.effective_start !== target.start || planned.effective_end !== target.end);
+              return (
+                <div key={range.id} className="space-y-1">
+                  <div className={rangeGrid}>
+                    <span className="text-center font-mono text-[11px] text-muted-foreground">#{index + 1}</span>
+                    <input
+                      className={fieldClass}
+                      type="number"
+                      min={bounds.min}
+                      max={bounds.max}
+                      placeholder={String(bounds.min)}
+                      aria-label={`Từ chương · range ${index + 1}`}
+                      value={range.start}
+                      onChange={(event) => updateRange(range.id, { start: event.target.value })}
+                    />
+                    <input
+                      className={fieldClass}
+                      type="number"
+                      min={bounds.min}
+                      max={bounds.max}
+                      placeholder={String(bounds.max)}
+                      aria-label={`Tới chương · range ${index + 1}`}
+                      value={range.end}
+                      onChange={(event) => updateRange(range.id, { end: event.target.value })}
+                    />
+                    <select
+                      className={fieldClass}
+                      aria-label={`Chia theo · range ${index + 1}`}
+                      value={range.mode}
+                      onChange={(event) =>
+                        updateRange(range.id, { mode: event.target.value as BuildRangeDraft["mode"], value: "" })
+                      }
+                    >
+                      <option value="size">Chương / patch</option>
+                      <option value="count">Số patch</option>
+                    </select>
+                    <input
+                      className={fieldClass}
+                      type="number"
+                      min="1"
+                      placeholder={range.mode === "count" ? "Số patch" : autoSize}
+                      aria-label={`${range.mode === "count" ? "Số patch" : "Chương / patch"} · range ${index + 1}`}
+                      value={range.value}
+                      onChange={(event) => updateRange(range.id, { value: event.target.value })}
+                    />
+                    {ranges.length > 1 ? (
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="icon"
+                        className="h-8 w-8 text-muted-foreground hover:text-destructive"
+                        title="Xóa range"
+                        aria-label={`Xóa range ${index + 1}`}
+                        onClick={() => removeRange(range.id)}
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </Button>
+                    ) : (
+                      <span />
+                    )}
+                  </div>
+                  <div className="pl-9 text-[11px]" aria-live="polite">
+                    {touched && inputErrors[index] ? (
+                      <span className="text-red-700">{inputErrors[index]}</span>
+                    ) : planned ? (
+                      planned.fully_locked ? (
+                        <span className="text-muted-foreground">Trong vùng khóa — không tạo patch nào.</span>
+                      ) : (
+                        <span>
+                          {target.error === undefined && numbering === "real" && !widened && (
+                            <span className="text-muted-foreground">
+                              mục {target.start + 1}–{target.end + 1}{" "}
+                            </span>
+                          )}
+                          → <span className="font-semibold">{planned.planned_count} patch</span>
+                          {planned.planned_count > 0 && ` · ${describeSizes(planned.chapter_counts)}`}
+                          {planned.leftovers.length > 0 && (
+                            <span className="text-amber-700">
+                              {" "}
+                              · patch cũ bị cắt: thêm {planned.leftovers.length} patch cho phần ngoài range (
+                              {planned.leftovers.map(patchText).join(", ")})
+                            </span>
+                          )}
+                          {widened && (
+                            <span className="text-amber-700">
+                              {" "}
+                              · thực tế áp dụng chương{" "}
+                              {rangeLabel(chapters, numbering, planned.effective_start, planned.effective_end)} (do
+                              vùng khóa)
+                            </span>
+                          )}
+                          {planned.first_patch && planned.last_patch && (
+                            <span className="block text-muted-foreground">
+                              {planned.planned_count > 1
+                                ? `Patch đầu ${patchText(planned.first_patch)} · patch cuối ${patchText(planned.last_patch)}`
+                                : `Patch ${patchText(planned.first_patch)}`}
+                            </span>
+                          )}
+                        </span>
+                      )
+                    ) : touched && inputsValid && !previewError ? (
+                      <span className="text-muted-foreground">Đang tính...</span>
+                    ) : null}
+                  </div>
+                </div>
+              );
+            })}
+            {previewError && <div className="text-xs text-red-700">{previewError}</div>}
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
@@ -699,11 +857,12 @@ export function BuildPanel({
                   <RotateCcw className="h-3.5 w-3.5" /> Retry lỗi ({failedCount})
                 </Button>
               )}
-              <Button variant="outline" size="sm" onClick={preview}>
-                <Eye className="h-3.5 w-3.5" /> Xem trước
-              </Button>
-              <Button size="sm" onClick={build} disabled={building}>
-                {building ? "Đang xây dựng..." : "Build patch"}
+              <Button size="sm" onClick={build} disabled={building || !inputsValid}>
+                {building
+                  ? "Đang xây dựng..."
+                  : batchPreview
+                    ? `Build ${batchPreview.patches.length} patch`
+                    : "Build patch"}
               </Button>
             </div>
           </div>
@@ -714,16 +873,10 @@ export function BuildPanel({
                 <span className="text-xs font-medium">
                   Kế hoạch: {batchPreview.patches.length} patch mới
                   {batchPreview.locked_prefix ? ` · giữ ${batchPreview.locked_prefix.patch_count} patch khóa` : ""}
+                  {batchPreview.renumbered_count
+                    ? ` · đánh số lại ${batchPreview.renumbered_count} patch theo thứ tự chương`
+                    : ""}
                 </span>
-                <button
-                  className="text-xs text-muted-foreground hover:text-foreground"
-                  onClick={() => {
-                    setBatchPreview(undefined);
-                    setRangeChecks([]);
-                  }}
-                >
-                  Ẩn
-                </button>
               </div>
 
               <DurationWarning patches={batchPreview.patches} className="border-b border-border" />
@@ -748,8 +901,7 @@ export function BuildPanel({
                 <Table>
                   <TableHeader className="sticky top-0 bg-card">
                     <TableRow>
-                      <TableHead>Từ</TableHead>
-                      <TableHead>Tới</TableHead>
+                      <TableHead colSpan={2}>{numbering === "real" ? "Chương" : "Mục"}</TableHead>
                       <TableHead>Chương / patch</TableHead>
                       <TableHead>Kết quả</TableHead>
                     </TableRow>
@@ -757,11 +909,13 @@ export function BuildPanel({
                   <TableBody>
                     {batchPreview.locked_prefix && (
                       <TableRow className="bg-slate-50">
-                        <TableCell className="py-1.5 font-mono text-xs">
-                          {batchPreview.locked_prefix.start_chapter + 1}
-                        </TableCell>
-                        <TableCell className="py-1.5 font-mono text-xs">
-                          {batchPreview.locked_prefix.end_chapter + 1}
+                        <TableCell className="py-1.5 font-mono text-xs" colSpan={2}>
+                          {rangeLabel(
+                            chapters,
+                            numbering,
+                            batchPreview.locked_prefix.start_chapter,
+                            batchPreview.locked_prefix.end_chapter
+                          )}
                         </TableCell>
                         <TableCell className="py-1.5 font-mono text-xs">
                           {batchPreview.locked_prefix.patch_sizes.length
@@ -779,16 +933,16 @@ export function BuildPanel({
                       </TableRow>
                     )}
                     {batchPreview.ranges.map((range) => {
-                      const configuredEnd =
-                        range.end_chapter != null && String(range.end_chapter).trim() !== ""
-                          ? Number(range.end_chapter) + 1
-                          : chapterMax + 1;
-                      const fromDisplay = range.fully_locked ? range.start_chapter + 1 : range.effective_start + 1;
-                      const toDisplay = range.fully_locked ? configuredEnd : range.effective_end + 1;
+                      const target = resolved[range.index];
+                      const [from, to] =
+                        range.fully_locked && target.error === undefined
+                          ? [target.start, target.end]
+                          : [range.effective_start, range.effective_end];
                       return (
                         <TableRow key={range.index}>
-                          <TableCell className="py-1.5 font-mono text-xs">{fromDisplay}</TableCell>
-                          <TableCell className="py-1.5 font-mono text-xs">{toDisplay}</TableCell>
+                          <TableCell className="py-1.5 font-mono text-xs" colSpan={2}>
+                            {rangeLabel(chapters, numbering, from, to)}
+                          </TableCell>
                           <TableCell className="py-1.5 font-mono text-xs">{range.patch_size}</TableCell>
                           <TableCell className="py-1.5 text-xs">
                             {range.fully_locked ? (
