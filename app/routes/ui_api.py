@@ -120,17 +120,21 @@ def books(request: Request, page: int = 1, per_page: int = 24):
 
 @router.get("/books/{book_id}")
 def book(request: Request, book_id: int):
+    from app.image_overlay import thumbnail_version
+    from app.production_defaults import get_effective_branding_config
     from app.tts_engine import list_tts_models
 
     with locked_conn(request) as conn:
         row = repository.get_book(conn, book_id)
         if row is None:
             raise HTTPException(404, "Không tìm thấy sách")
+        branding = get_effective_branding_config(conn, row)
         lock_reasons = repository.patch_lock_reasons(conn, book_id)
         changed_map = repository.patch_content_changed_map(conn, book_id)
         patches = []
         for item in repository.list_patches(conn, book_id):
             entry = asdict(item)
+            entry["thumbnail_version"] = thumbnail_version(row, item, branding)
             entry["locked"] = item.id in lock_reasons
             entry["lock_reason"] = lock_reasons.get(item.id)
             entry["content_changed"] = item.id in changed_map

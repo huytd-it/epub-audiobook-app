@@ -3,7 +3,9 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import logging
+import sqlite3
 import threading
+import time
 import traceback
 from datetime import datetime, timedelta, timezone
 
@@ -16,6 +18,15 @@ from .models import CANCELLING, HandlerSpec, JobFatalError, JobRescheduled
 EGRESS_DEFER_KEY = "_egress_defer_count"
 _EGRESS_BASE_DEFER_SECONDS = 120
 _EGRESS_MAX_DEFER_SECONDS = 600
+
+# Dispatcher và reaper chạy ngay trên event loop: chờ khoá theo busy_timeout chung (15s)
+# sẽ đứng cả web server. Chờ ngắn rồi thử lại ở nhịp poll sau.
+_LOOP_BUSY_TIMEOUT_MS = 250
+_LOCK_WARNING_INTERVAL_SECONDS = 30.0
+
+
+def _is_locked(exc: BaseException) -> bool:
+    return isinstance(exc, sqlite3.OperationalError) and "locked" in str(exc)
 
 
 def egress_defer_seconds(count: int) -> int:
@@ -70,6 +81,7 @@ class JobQueue:
         self._lock = threading.Lock()
         self._running = {}
         self._cancel = set()
+        self._lock_warned_at = None
         self.last_heartbeat_at = datetime.now(timezone.utc).isoformat()
 
     def capacity(self, job_type):
@@ -127,7 +139,7 @@ class JobQueue:
         if capacity <= 0:
             return
         sem = asyncio.Semaphore(capacity)
-        conn = self._conn_factory()
+        conn = self._loop_connection()
         sequence = 0
         try:
             while not self._stop.is_set():
@@ -149,9 +161,12 @@ class JobQueue:
                 sequence += 1
                 try:
                     job = store.claim(conn, job_type, f"{job_type}#{sequence}")
-                except Exception:
-                    logging.exception(
-                        "event=queue.dispatch.claim_failed job_type=%s", job_type)
+                except Exception as exc:
+                    if _is_locked(exc):
+                        self._warn_locked("claim", job_type)
+                    else:
+                        logging.exception(
+                            "event=queue.dispatch.claim_failed job_type=%s", job_type)
                     # Nhả slot đã xin (nếu không sẽ rò semaphore) và mở lại connection
                     # vì lần lỗi này có thể là DB hỏng/khóa, không phải chỉ một câu SQL.
                     sem.release()
@@ -175,19 +190,35 @@ class JobQueue:
             conn.close()
         except Exception:
             pass
-        return self._conn_factory()
+        return self._loop_connection()
+
+    def _loop_connection(self):
+        conn = self._conn_factory()
+        conn.execute(f"PRAGMA busy_timeout = {_LOOP_BUSY_TIMEOUT_MS}")
+        return conn
+
+    def _warn_locked(self, action, job_type=None):
+        """DB bận là tình trạng tạm thời: một dòng mỗi 30s thay vì traceback mỗi nhịp poll."""
+        now = time.monotonic()
+        if self._lock_warned_at is not None and now - self._lock_warned_at < _LOCK_WARNING_INTERVAL_SECONDS:
+            return
+        self._lock_warned_at = now
+        logging.warning("event=queue.db_busy action=%s job_type=%s", action, job_type)
 
     async def _reaper(self):
         try:
             while not self._stop.is_set():
                 await asyncio.sleep(max(self._poll, 5))
-                conn = self._conn_factory()
+                conn = self._loop_connection()
                 try:
                     store.reap_stale(conn, older_than_seconds=self._reap)
-                except Exception:
+                except Exception as exc:
                     # Một lần reap lỗi (DB khóa) không được giết reaper: chết rồi thì
                     # job 'running' treo sẽ không bao giờ được trả về 'pending' nữa.
-                    logging.exception("event=queue.reaper.failed")
+                    if _is_locked(exc):
+                        self._warn_locked("reap")
+                    else:
+                        logging.exception("event=queue.reaper.failed")
                 finally:
                     conn.close()
         except asyncio.CancelledError:
@@ -257,6 +288,8 @@ class JobQueue:
                     conn, job.id, exc.next_retry_at, exc.message, worker_id=job.worker_id,
                 )
         except Exception as exc:
+            # Handler lỗi giữa transaction: nhả khoá trước khi ghi trạng thái job.
+            conn.rollback()
             ctx.log(traceback.format_exc(), level=logging.ERROR)
             # Job đã bị bấm hủy mà còn lỗi: tôn trọng yêu cầu hủy thay vì đưa về
             # pending retry (người dùng hủy xong job vẫn sống lại là bug).

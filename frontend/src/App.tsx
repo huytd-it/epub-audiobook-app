@@ -24,6 +24,8 @@ import { EffectsPage } from "@/pages/EffectsPage";
 import { ProductionSettingsPage } from "@/pages/ProductionSettingsPage";
 import { GameplayPage } from "@/pages/GameplayPage";
 import { TtsModelsPage } from "@/pages/TtsModelsPage";
+import { OverlayTemplatesPage } from "@/pages/overlay-templates/OverlayTemplatesPage";
+import { OverlayTemplateEditor } from "@/pages/overlay-templates/OverlayTemplateEditor";
 import { NotFound } from "@/pages/NotFound";
 import { ToastViewport } from "@/components/ui/toast";
 import { ConfirmDialogHost } from "@/components/ui/confirm";
@@ -60,6 +62,9 @@ function App() {
         <Route path="/production-defaults" element={<ProductionSettingsPage />} />
         <Route path="/gameplay" element={<GameplayPage />} />
         <Route path="/tts-models" element={<TtsModelsPage />} />
+        <Route path="/overlay-templates" element={<OverlayTemplatesPage />} />
+        <Route path="/overlay-templates/new" element={<OverlayTemplateEditor />} />
+        <Route path="/overlay-templates/:id" element={<OverlayTemplateEditor />} />
         <Route path="*" element={<NotFound />} />
       </Routes>
     </Shell>

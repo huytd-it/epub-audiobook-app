@@ -2,12 +2,15 @@ import json
 from datetime import datetime, timezone
 from pathlib import Path
 
+import pytest
+
 from app import db, youtube
 from app.config import settings
 from app.jobqueue import store
 from app.jobqueue.context import JobContext
 from app.jobqueue.handlers import patch_video
 from app.jobqueue.joblog import JobLogger
+from app.jobqueue.models import JobFatalError
 from app.video_integrity import ValidationFacts, ValidationResult
 
 
@@ -134,3 +137,44 @@ def test_cancelled_job_skips_registration_and_publish(tmp_path, monkeypatch):
     assert conn.execute("SELECT COUNT(*) AS c FROM videos").fetchone()["c"] == 0
     assert conn.execute("SELECT COUNT(*) AS c FROM patch_pipeline").fetchone()["c"] == 0
     assert [j.job_type for j in store.list_jobs(conn)] == ["patch_video"]
+
+
+def _render_sequence_snapshot(tmp_path, monkeypatch, backgrounds, image):
+    """Chạy _render_from_snapshot với một chuỗi nền; trả về danh sách nền thật sự được dựng."""
+    from app import repository
+
+    conn = db.connect(str(tmp_path / "seq.db")); db.init_schema(conn)
+    now = datetime.now(timezone.utc).isoformat()
+    audio = tmp_path / "a.wav"; audio.write_bytes(b"a")
+    thumb = tmp_path / "thumb.png"; thumb.write_bytes(b"t")
+    monkeypatch.setattr(settings, "data_root", str(tmp_path))
+    conn.execute("INSERT INTO book (id,title,original_filename,epub_path,patch_size,status,video_resolution,video_fps,created_at,updated_at) VALUES (1,'B','b','b',1,'done','1280x720',24,?,?)", (now, now))
+    conn.execute("INSERT INTO patch (id,book_id,patch_index,chapter_start,chapter_end,status,audio_path,created_at,updated_at) VALUES (2,1,0,0,0,'done',?,?,?)", (str(audio), now, now)); conn.commit()
+    patch = repository.get_patch(conn, 2); book = repository.get_book(conn, 1)
+    seen = []
+    monkeypatch.setattr(patch_video, "save_video_branding", lambda *a, **k: None)
+    monkeypatch.setattr(patch_video.video_gen, "generate_background_sequence",
+                        lambda bgs, a, out, **kw: (seen.extend(bgs), Path(out).write_bytes(b"v")))
+    monkeypatch.setattr(patch_video, "validate_video", lambda p, **kw: ValidationResult(True, None, "", (), ValidationFacts(), 0))
+    job_id = store.enqueue(conn, "patch_video", payload={"patch_id": 2}, book_id=1)
+    ctx = JobContext(store.claim(conn, "patch_video", "w"), conn, JobLogger(job_id, "patch_video"), lambda: False)
+    patch_video._render_from_snapshot(ctx, patch, book, {}, {
+        "audio_path": str(audio), "audio_fingerprint": patch_video.audio_fingerprint(patch),
+        "thumbnail_path": str(thumb), "render_config": {"resolution": "1280x720", "fps": 24},
+        "background_type": "media", "sequence": True, "backgrounds": backgrounds, "image": image,
+        "sequence_config": {},
+    })
+    return seen
+
+
+def test_snapshot_sequence_skips_backgrounds_deleted_after_enqueue(tmp_path, monkeypatch):
+    kept = tmp_path / "kept.jpg"; kept.write_bytes(b"k")
+    gone = str(tmp_path / "video.mp4")
+    # Cả ``image`` lẫn một nền trong danh sách đều đã bị xoá.
+    assert _render_sequence_snapshot(tmp_path, monkeypatch, [gone, str(kept)], gone) == [str(kept)]
+
+
+def test_snapshot_sequence_fails_when_every_background_is_gone(tmp_path, monkeypatch):
+    gone = [str(tmp_path / "a.mp4"), str(tmp_path / "b.mp4")]
+    with pytest.raises(JobFatalError, match="all 2 backgrounds missing"):
+        _render_sequence_snapshot(tmp_path, monkeypatch, gone, gone[0])

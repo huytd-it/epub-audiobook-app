@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useState, useSyncExternalStore } from "react";
 import { Download, ImageOff, RefreshCw } from "lucide-react";
 import { postJson } from "@/api";
 import { Button } from "@/components/ui/button";
@@ -12,11 +12,42 @@ import {
 } from "@/components/ui/dialog";
 import { cn } from "@/lib/utils";
 
-/** Endpoint ảnh thumbnail của một patch (server render overlay + cache PNG). */
-export function patchThumbnailUrl(bookId: number | string, patchId: number | string, v?: number) {
-  const base = `/books/${bookId}/patches/${patchId}/overlay-image`;
-  return v != null ? `${base}?v=${v}` : base;
+type VersionPart = string | number | null | undefined;
+
+/** Ghép các dấu phiên bản thành `?v=`. Trình duyệt giữ ảnh đã giải mã theo URL trong
+ * suốt phiên, bất kể Cache-Control, nên ảnh đổi thì URL cũng phải đổi. */
+export function versionQuery(...parts: VersionPart[]) {
+  const value = parts.filter(Boolean).join("-");
+  return value ? `?v=${encodeURIComponent(value)}` : "";
 }
+
+/** Endpoint ảnh thumbnail của một patch (server render overlay + cache PNG). */
+export function patchThumbnailUrl(bookId: number | string, patchId: number | string, ...version: VersionPart[]) {
+  return `/books/${bookId}/patches/${patchId}/overlay-image${versionQuery(...version)}`;
+}
+
+let allEpoch = 0;
+let latestEpoch = 0;
+const patchEpochs = new Map<number, number>();
+const epochListeners = new Set<() => void>();
+const subscribeEpoch = (listener: () => void) => {
+  epochListeners.add(listener);
+  return () => { epochListeners.delete(listener); };
+};
+
+/** Tải lại thumbnail đang hiện sau khi server vẽ lại: một tập, hoặc tất cả nếu bỏ trống.
+ * Giữ ở cấp module để đóng/mở hộp thoại hay đổi trang không quay về ảnh cũ. */
+export function refreshThumbnails(patchId?: number) {
+  latestEpoch = Date.now();
+  if (patchId == null) allEpoch = latestEpoch;
+  else patchEpochs.set(patchId, latestEpoch);
+  epochListeners.forEach((listener) => listener());
+}
+
+/** Lần vẽ lại gần nhất của một tập; bỏ trống thì của bất kỳ tập nào. */
+export const useThumbnailEpoch = (patchId?: number) =>
+  useSyncExternalStore(subscribeEpoch, () =>
+    patchId == null ? latestEpoch : Math.max(allEpoch, patchEpochs.get(patchId) || 0));
 
 type ThumbState = "idle" | "loading" | "ready" | "missing";
 
@@ -33,7 +64,7 @@ export function PatchThumbnail({
   label,
   hasPatchImage,
   thumbnailReady,
-  version,
+  contentVersion,
   className,
   onPreview,
 }: {
@@ -44,13 +75,15 @@ export function PatchThumbnail({
   hasPatchImage?: boolean;
   /** Pipeline đã render thumbnail xong. */
   thumbnailReady?: boolean;
-  /** Tăng sau khi regenerate để ép trình duyệt tải lại ảnh mới. */
-  version?: number;
+  /** Dấu cấu hình thumbnail từ server: đổi nền, chữ, tên hay branding là đổi. */
+  contentVersion?: string;
   className?: string;
   onPreview?: () => void;
 }) {
   const [state, setState] = useState<ThumbState>("idle");
-  const url = patchThumbnailUrl(bookId, patchId, version);
+  const url = patchThumbnailUrl(bookId, patchId, contentVersion, useThumbnailEpoch(Number(patchId)));
+  // Ảnh từng lỗi 404 phải được thử lại khi có nền mới.
+  useEffect(() => setState("idle"), [url]);
   const sourceLabel = hasPatchImage
     ? "Ảnh nền riêng của tập này"
     : "Ảnh nền chung của sách";
@@ -115,25 +148,21 @@ export function PatchThumbnailDialog({
   open,
   onOpenChange,
   onMessage,
-  onRegenerated,
 }: {
   bookId: number | string;
-  patch?: { id: number; patch_index: number; name: string; image_path?: string | null } | null;
+  patch?: { id: number; patch_index: number; name: string; image_path?: string | null; thumbnail_version?: string } | null;
   /** Cờ nguồn nền riêng — payload trang Quản lý Patch không mang image_path. */
   hasPatchImage?: boolean;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onMessage: (message: string) => void;
-  /** Gọi sau khi regenerate xong để bảng tải lại ảnh (tăng version). */
-  onRegenerated?: (patchId: number) => void;
 }) {
-  const [version, setVersion] = useState(0);
   const [regenerating, setRegenerating] = useState(false);
   const [missing, setMissing] = useState(false);
-  const url = patch ? patchThumbnailUrl(bookId, patch.id, version || undefined) : "";
+  const epoch = useThumbnailEpoch(patch?.id);
+  const url = patch ? patchThumbnailUrl(bookId, patch.id, patch.thumbnail_version, epoch) : "";
 
   useEffect(() => {
-    setVersion(0);
     setMissing(false);
     setRegenerating(false);
   }, [open, patch?.id]);
@@ -150,16 +179,15 @@ export function PatchThumbnailDialog({
         onMessage(result.failed[0].error || "Tạo lại thumbnail thất bại.");
         return;
       }
-      setVersion(Date.now());
+      refreshThumbnails(patch.id);
       setMissing(false);
       onMessage(`Đã tạo lại thumbnail cho patch #${patch.patch_index + 1}.`);
-      onRegenerated?.(patch.id);
     } catch (error) {
       onMessage(error instanceof Error ? error.message : String(error));
     } finally {
       setRegenerating(false);
     }
-  }, [bookId, patch, onMessage, onRegenerated]);
+  }, [bookId, patch, onMessage]);
 
   const label = patch ? patch.name || `Patch ${patch.patch_index + 1}` : "";
 
@@ -212,20 +240,4 @@ export function PatchThumbnailDialog({
       </DialogContent>
     </Dialog>
   );
-}
-
-/** Hook nhỏ giữ version theo patch để bảng ép tải lại ảnh sau regenerate. */
-export function useThumbnailVersions() {
-  const [versions, setVersions] = useState<Record<number, number>>({});
-  const bump = useCallback((patchId: number) => {
-    setVersions((prev) => ({ ...prev, [patchId]: Date.now() }));
-  }, []);
-  return { versions, bump };
-}
-
-/** Giữ tham chiếu ổn định cho callback regenerate truyền xuống dialog. */
-export function useStableRegenerated(onRegenerated?: (patchId: number) => void) {
-  const ref = useRef(onRegenerated);
-  ref.current = onRegenerated;
-  return useCallback((patchId: number) => ref.current?.(patchId), []);
 }

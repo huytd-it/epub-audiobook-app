@@ -357,6 +357,9 @@ async def reimport(
                 created = repository.extend_patches(conn, book_id)
                 result["patches_created"] = len(created)
                 result["patch_indices"] = [patch.patch_index for patch in created]
+                result["patches_too_long"] = [
+                    entry["patch_index"] for entry in extend_plan if entry["duration_warning"] == "over"
+                ]
             else:
                 result["patches_created"] = 0
                 result["patches_replaced"] = 0

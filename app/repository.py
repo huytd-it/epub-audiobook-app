@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
-from app.audio_merge import cleanup_chunk_dir
+from app.audio_merge import YOUTUBE_MAX_SECONDS, cleanup_chunk_dir
 from app.chunk_store import (
     ChunkStore, get_book_chapters_dir, get_chapter_chunk_dir, remap_chapter_stores, resolve_plan_chunks,
 )
@@ -618,10 +618,12 @@ def _pipeline_row_has_video(row) -> bool:
 def patch_lock_reasons(conn: sqlite3.Connection, book_id: int) -> dict[int, str]:
     """Patches that must be preserved by a rebuild/regroup.
 
-    Any patch that has entered the video/publish pipeline (even if its video is still
-    queued/rendering or failed after starting), already has a video file/row, or has
-    an active job is locked. A force build never deletes or regroups it; it can still
-    be recreated individually from its own patch row.
+    Any patch that already has a video file/row, whose pipeline owns or is producing
+    a video (queued/rendering/done, or at an upload/publish stage), or has an active
+    job is locked. A pipeline row that has not produced a video yet does not lock the
+    patch — notably after "Xóa video" resets it to stage='video', video_status='pending',
+    the patch must become editable again. A force build never deletes or regroups a
+    locked patch; it can still be recreated individually from its own patch row.
     """
     rows = conn.execute(
         """SELECT p.id, p.patch_index, p.status, pp.patch_id AS pipeline_id, pp.stage,
@@ -677,14 +679,8 @@ def patch_lock_reasons(conn: sqlite3.Connection, book_id: int) -> dict[int, str]
             reasons[patch_id] = "Đang tổng hợp audio — không thể gộp/xóa"
         elif has_video_file or patch_id in video_patch_ids:
             reasons[patch_id] = "Đã có video — chỉ có thể tạo lại riêng patch này"
-        elif row["pipeline_id"] is not None:
-            stages = str(row["stage"] or "").lower()
-            if row["video_path"] or row["video_status"] == "done" or stages in {
-                "upload", "video_done", "thumbnail_setting", "playlist", "published"
-            }:
-                reasons[patch_id] = "Đã có video — chỉ có thể tạo lại riêng patch này"
-            else:
-                reasons[patch_id] = "Đã vào quy trình video — chỉ có thể tạo lại riêng patch này"
+        elif row["pipeline_id"] is not None and _pipeline_row_has_video(row):
+            reasons[patch_id] = "Đã có video — chỉ có thể tạo lại riêng patch này"
         elif patch_id in active_job_patch_ids:
             job_type = active_job_types.get(patch_id, "")
             reasons[patch_id] = (
@@ -1136,6 +1132,7 @@ def delete_book(conn: sqlite3.Connection, book_id: int, data_root: str) -> bool:
 
     book = get_book(conn, book_id)
     if book is None:
+        conn.rollback()  # UPDATE ở trên mở transaction kể cả khi khớp 0 dòng
         logger.warning("delete_book refused: book_id=%s not found in DB", book_id)
         return False
 
@@ -1944,6 +1941,36 @@ def build_patch_chunk_plan(
 # ---------------------------------------------------------------------------
 
 
+# Tốc độ đọc để ước lượng thời lượng từ số ký tự. Đo trên các patch đã có audio:
+# 14,9–15,7 ký tự/giây (đã gồm khoảng nghỉ), nên ước lượng lệch chừng 5%.
+_SPEECH_CHARS_PER_SECOND = 15
+# Từ mức này trở lên thì sai số ước lượng đủ để patch vượt giới hạn thật.
+_DURATION_NEAR_LIMIT_RATIO = 0.95
+
+
+def _estimate_patch_duration(conn: sqlite3.Connection, book_id: int, start: int, end: int) -> dict:
+    """Ước lượng thời lượng audio của một patch sắp tạo, so với giới hạn YouTube.
+
+    ``duration_warning``: "over" (vượt), "near" (sát, có thể vượt) hoặc None.
+    ``suggested_patch_size``: số chương/patch nên dùng khi có cảnh báo; None nếu
+    không cần, hoặc patch chỉ có một chương nên không chia nhỏ hơn được."""
+    row = conn.execute(
+        """SELECT COUNT(*) AS n, COALESCE(SUM(char_count), 0) AS chars FROM chapter
+            WHERE book_id = ? AND is_excluded = 0 AND chapter_index BETWEEN ? AND ?""",
+        (book_id, start, end),
+    ).fetchone()
+    seconds = row["chars"] / _SPEECH_CHARS_PER_SECOND
+    safe_seconds = YOUTUBE_MAX_SECONDS * _DURATION_NEAR_LIMIT_RATIO
+    warning = "over" if seconds > YOUTUBE_MAX_SECONDS else "near" if seconds > safe_seconds else None
+    suggested = max(1, int(row["n"] * safe_seconds / seconds)) if warning and row["n"] > 1 else None
+    return {
+        "chapter_count": row["n"],
+        "estimated_seconds": round(seconds),
+        "duration_warning": warning,
+        "suggested_patch_size": suggested,
+    }
+
+
 def _planned_patch_entry(
     conn: sqlite3.Connection,
     book_id: int,
@@ -1970,6 +1997,7 @@ def _planned_patch_entry(
         "name": row["title"] if row else "",
         "chunk_count": max(1, math.ceil(total_chars / _TTS_MAX_CHARS)),
         "patch_size": patch_size,
+        **_estimate_patch_duration(conn, book_id, start, end),
     }
 
 

@@ -260,3 +260,36 @@ def test_append_tail_merges_into_partial_custom_tail_patch(conn):
     assert [(p.chapter_start, p.chapter_end, p.patch_size) for p in created] == [(40, 69, 30)]
     assert repository.get_patch(conn, first.id) is not None
     assert repository.uncovered_chapter_indices(conn, book_id) == []
+
+
+def test_planned_patches_warn_when_estimated_audio_exceeds_youtube_limit(conn):
+    book_id = _seed(conn, 60, 10)
+    # 30 000 ký tự/chương ≈ 2 000 giây; giới hạn 43 200 giây ≈ 21,6 chương.
+    conn.execute("UPDATE chapter SET char_count = 30000 WHERE book_id = ?", (book_id,))
+    conn.commit()
+
+    def plan(size):
+        ranges = [{"start_chapter": "0", "end_chapter": "", "patch_size": str(size)}]
+        return repository.preview_auto_build_ranges_plan(conn, book_id, ranges)["patches"]
+
+    over = plan(30)
+    assert [(p["estimated_seconds"], p["duration_warning"]) for p in over] == [(60000, "over")] * 2
+    suggested = over[0]["suggested_patch_size"]
+    assert suggested == 20
+    assert all(p["duration_warning"] is None and p["suggested_patch_size"] is None for p in plan(suggested))
+    assert plan(21)[0]["duration_warning"] == "near"
+
+    # Chương bị loại không được đọc nên không tính vào thời lượng.
+    conn.execute("UPDATE chapter SET is_excluded = 1 WHERE book_id = ? AND chapter_index BETWEEN 1 AND 15", (book_id,))
+    conn.commit()
+    first = repository._planned_patch_entry(conn, book_id, 0, 29, 0, 30)
+    assert (first["chapter_count"], first["estimated_seconds"], first["duration_warning"]) == (15, 30000, None)
+
+
+def test_extend_plan_warns_and_single_oversized_chapter_has_no_suggestion(conn):
+    book_id = _seed(conn, 2, 1)
+    conn.execute("UPDATE chapter SET char_count = 700000 WHERE book_id = ? AND chapter_index = 1", (book_id,))
+    conn.commit()
+    short, long = repository.preview_extend_patches(conn, book_id)
+    assert short["duration_warning"] is None
+    assert (long["duration_warning"], long["suggested_patch_size"]) == ("over", None)

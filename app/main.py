@@ -14,7 +14,7 @@ from fastapi.staticfiles import StaticFiles
 
 from app import db, egress, repository
 from app.config import settings
-from app.routes import (ai, background_videos, book_text, books, chapter_audio, database_io, downloads, drive, effects, fonts, gameplay, intro, kaggle, local_bridge, logs, media_browser, music, platform,
+from app.routes import (ai, background_videos, book_text, books, chapter_audio, database_io, downloads, drive, effects, fonts, gameplay, intro, kaggle, local_bridge, logs, media_browser, music, overlay_templates, platform,
     network, patches, photos, production_settings, queue, socials, text_studio, tts_models, ui_api, validation, vault_thumbs, video, video_api, voices, youtube)
 import asyncio
 
@@ -185,6 +185,7 @@ app.include_router(network.router)
 app.include_router(background_videos.router)
 app.include_router(platform.router)
 app.include_router(vault_thumbs.router)
+app.include_router(overlay_templates.router)
 
 
 SPA_DIR = Path("app/spa_dist")
@@ -210,6 +211,7 @@ _SPA_PATHS = (
     re.compile(r"^/books(?:/upload|/\d+|/\d+/chapters/preview-ui|/\d+/patches/build|/\d+/patches/\d+/chunks|/\d+/text-studio)?$"),
     re.compile(r"^/(?:queue|media|music|photos|voices|effects|youtube|drive|database-io|logs|production-defaults|gameplay|media-browser|network|platform)$"),
     re.compile(r"^/socials(?:/(?:youtube|facebook|tiktok))?$"),
+    re.compile(r"^/overlay-templates(?:/(?:new|\d+))?$"),
 )
 
 

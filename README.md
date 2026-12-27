@@ -362,6 +362,7 @@ Chế độ nhập: **Gộp** (mặc định — dò sách gốc theo bundle id/
 | `/logs` | 📝 | Log ứng dụng |
 | `/drive` | 💾 | Quản lý Google Drive sync targets & rclone |
 | `/media-browser` | 🖼️ | Duyệt media library |
+| `/overlay-templates` | 🔤 | Thư viện mẫu lớp chữ cho thumbnail và bìa podcast; agent thêm mẫu bằng skill `overlay-template-design` |
 
 ---
 

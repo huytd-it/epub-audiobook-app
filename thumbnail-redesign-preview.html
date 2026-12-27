@@ -1,0 +1,493 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mockup: Tab Thumbnail (đề xuất)</title>
+<style>
+  :root{--bg:#f4f4f5;--card:#fff;--border:#e4e4e7;--text:#18181b;--muted:#71717a;--primary:#18181b;--primary-fg:#fafafa;--accent:#facc15;--ok:#047857;--ok-bg:#ecfdf5;--warn:#b45309;--warn-bg:#fffbeb;--bad:#b91c1c;--bad-bg:#fef2f2;--radius:8px}
+  *{box-sizing:border-box} body{margin:0;font:14px/1.45 Inter,system-ui,-apple-system,"Segoe UI",sans-serif;background:var(--bg);color:var(--text);-webkit-font-smoothing:antialiased}
+  button,input,select{font:inherit} button{cursor:pointer} a{color:#2563eb}
+  .wrap{max-width:1280px;margin:0 auto;padding:20px 20px 40px}
+  .mock-banner{background:var(--warn-bg);border:1px solid #fde68a;color:#92400e;border-radius:var(--radius);padding:10px 14px;font-size:12px;margin-bottom:16px}
+  .mock-banner b{font-weight:700}
+  .crumb{font-size:12px;color:var(--muted);margin-bottom:8px;display:inline-flex;gap:6px;align-items:center;background:none;border:0;padding:0}
+  h1.book{font-size:22px;margin:0;font-weight:700;display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+  .sub{color:var(--muted);font-size:12px;margin-top:4px}
+  .badge{display:inline-flex;align-items:center;gap:4px;border:1px solid var(--border);border-radius:999px;padding:2px 8px;font-size:11px;background:#fff;font-weight:600}
+  .badge.ok{background:var(--ok-bg);border-color:#a7f3d0;color:var(--ok)} .badge.warn{background:var(--warn-bg);border-color:#fde68a;color:var(--warn)} .badge.dark{background:var(--primary);color:#fff;border-color:var(--primary)} .badge.mut{background:#fafafa;color:var(--muted)}
+  .tabbar{display:flex;gap:2px;background:#e9e9ec;border:1px solid var(--border);border-radius:8px;padding:3px;margin:16px 0 14px;overflow-x:auto}
+  .tabbar button{flex:1;white-space:nowrap;border:0;background:transparent;border-radius:6px;padding:7px 12px;font-size:13px;font-weight:600;color:#52525b}
+  .tabbar button.on{background:#fff;color:var(--text);box-shadow:0 1px 2px rgba(0,0,0,.08)}
+  .tabbar .cnt{background:#e4e4e7;border-radius:999px;font-size:11px;padding:0 6px;margin-left:4px}
+  .stats{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-bottom:14px}
+  .stat{background:var(--card);border:1px solid var(--border);border-radius:var(--radius);padding:12px 14px;display:flex;gap:10px;align-items:center}
+  .stat .n{font:700 20px/1 ui-monospace,monospace} .stat .l{font-size:11px;color:var(--muted);margin-top:3px}
+  .main{display:grid;grid-template-columns:minmax(0,1fr) 370px;gap:16px;align-items:start}
+  .card{background:var(--card);border:1px solid var(--border);border-radius:var(--radius)}
+  .card .body{padding:16px} .card h2{font-size:14px;margin:0 0 4px} .card .hint{font-size:12px;color:var(--muted)}
+  .stepper{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:14px}
+  .stepper button{flex:1;min-width:150px;text-align:left;border:1px solid var(--border);background:#fff;border-radius:var(--radius);padding:10px 12px;display:flex;gap:10px;align-items:flex-start}
+  .stepper button.on{border-color:var(--primary);box-shadow:inset 0 0 0 1px var(--primary)}
+  .stepper .num{width:22px;height:22px;border-radius:999px;background:#e4e4e7;color:#3f3f46;font:700 12px/22px ui-monospace;text-align:center;flex:none}
+  .stepper button.on .num{background:var(--primary);color:#fff}
+  .stepper .t{font-weight:700;font-size:13px} .stepper .d{font-size:11px;color:var(--muted)}
+  .panel{display:none}.panel.on{display:block}
+  .srcgrid{display:grid;grid-template-columns:repeat(2,1fr);gap:10px}
+  .src{border:1px solid var(--border);border-radius:var(--radius);padding:12px;background:#fff;text-align:left;width:100%}
+  .src.on{border-color:var(--primary);box-shadow:inset 0 0 0 1px var(--primary);background:#fafafa}
+  .src .t{font-weight:700;font-size:13px;display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+  .src .d{font-size:11px;color:var(--muted);margin-top:3px}
+  .subbox{border:1px solid var(--border);border-radius:var(--radius);padding:12px;margin-top:12px;background:#fff}
+  .subbox h3{margin:0 0 8px;font-size:13px}
+  .hidden{display:none!important}
+  .field{height:36px;border:1px solid var(--border);border-radius:6px;padding:0 10px;width:100%;background:#fff;color:var(--text)}
+  .field:focus{outline:2px solid rgba(24,24,27,.18);border-color:var(--primary)}
+  select.field{padding-right:28px}
+  .lbl{font-size:12px;font-weight:600;display:block;margin-bottom:6px}
+  .lbl .h{font-weight:400;color:var(--muted);float:right}
+  .thumbs{display:flex;gap:10px;overflow-x:auto;padding:4px 2px 8px}
+  .thumb{flex:none;width:150px;border:2px solid transparent;border-radius:6px;overflow:hidden;background:#000;padding:0;text-align:left}
+  .thumb img{width:100%;aspect-ratio:16/9;object-fit:cover;display:block}
+  .thumb span{display:block;font-size:10px;padding:4px 6px;background:#fff;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .thumb.on{border-color:var(--primary)}
+  .drop{border:2px dashed var(--border);border-radius:var(--radius);padding:26px;text-align:center;color:var(--muted);font-size:12px;background:#fafafa}
+  .chips{display:flex;gap:6px;flex-wrap:wrap}
+  .chip{border:1px solid var(--border);background:#fff;border-radius:999px;padding:5px 10px;font-size:12px;font-weight:600}
+  .chip.on{background:var(--primary);color:#fff;border-color:var(--primary)}
+  .chip code{font-family:ui-monospace,monospace;font-weight:700}
+  .row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+  .btn{height:34px;padding:0 14px;border-radius:6px;border:1px solid var(--border);background:#fff;font-size:13px;font-weight:600;display:inline-flex;gap:7px;align-items:center}
+  .btn.pri{background:var(--primary);color:var(--primary-fg);border-color:var(--primary)}
+  .btn.sm{height:28px;padding:0 10px;font-size:12px}
+  .btn:disabled{opacity:.5;cursor:not-allowed}
+  .check{display:inline-flex;gap:7px;align-items:center;font-size:12px;cursor:pointer}
+  .check input{accent-color:var(--primary);width:15px;height:15px}
+  .selvids{display:flex;gap:8px;flex-wrap:wrap;margin:10px 0}
+  .selvid{position:relative;width:112px;height:63px;border-radius:6px;overflow:hidden;border:1px solid var(--border)}
+  .selvid img{width:100%;height:100%;object-fit:cover}
+  .selvid button{position:absolute;right:3px;top:3px;width:20px;height:20px;border-radius:4px;border:0;background:rgba(0,0,0,.65);color:#fff;line-height:1}
+  .precedence{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:14px;font-size:11px}
+  .prec{border:1px solid var(--border);border-radius:6px;padding:7px 10px;background:#fafafa}
+  .prec b{display:block;font-size:12px}
+  .arrow{color:var(--muted)}
+  .templates{display:grid;grid-template-columns:repeat(4,1fr);gap:10px}
+  .tpl{border:1px solid var(--border);border-radius:var(--radius);padding:8px;background:#fff;text-align:left}
+  .tpl.on{border-color:var(--primary);box-shadow:inset 0 0 0 1px var(--primary)}
+  .tpl .sw{height:38px;border-radius:4px;display:flex;align-items:center;justify-content:center;font-weight:800;font-size:16px}
+  .tpl .n{font-size:12px;font-weight:700;margin-top:7px;display:block}
+  .tpl .d{font-size:10px;color:var(--muted);display:block}
+  .grid2{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+  .posgrid{display:grid;grid-template-columns:repeat(3,44px);gap:5px;width:max-content}
+  .posgrid button{height:36px;border:1px solid var(--border);background:#fff;border-radius:6px;display:flex;align-items:center;justify-content:center}
+  .posgrid button i{width:8px;height:8px;border-radius:99px;background:#a1a1aa;display:block}
+  .posgrid button.on{border-color:var(--primary);background:#fafafa}
+  .posgrid button.on i{background:var(--primary)}
+  input[type=range]{accent-color:var(--primary);width:100%}
+  details.adv{border:1px solid var(--border);border-radius:var(--radius);margin-top:12px;background:#fff}
+  details.adv summary{padding:10px 12px;font-weight:700;font-size:12px;cursor:pointer}
+  details.adv .in{padding:0 12px 12px}
+  .mini{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}
+  .layerhead{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+  .iconbtn{width:28px;height:28px;border:1px solid var(--border);background:#fff;border-radius:6px;line-height:1}
+  .rail{position:sticky;top:16px;display:grid;gap:14px}
+  .preview{position:relative;aspect-ratio:16/9;background:#111;border-radius:6px 6px 0 0;overflow:hidden}
+  .preview img.bg{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
+  .pbox{position:absolute;font-family:Cambria,Georgia,serif;font-weight:700;background:rgba(250,204,21,.96);color:#111;padding:9px 15px;border-radius:6px;font-size:28px;line-height:1.15;white-space:nowrap;transition:all .15s}
+  .preview .srcbadge{position:absolute;right:8px;bottom:8px}
+  .podmini{display:flex;gap:12px;align-items:center}
+  .podmini .sq{width:92px;height:92px;border-radius:6px;overflow:hidden;flex:none;border:1px solid var(--border);position:relative}
+  .podmini .sq img{width:100%;height:100%;object-fit:cover}
+  .checklist{list-style:none;margin:10px 0 0;padding:0;font-size:12px;display:grid;gap:7px}
+  .checklist li{display:flex;justify-content:space-between;gap:8px}
+  .checklist .ok{color:var(--ok);font-weight:700}.checklist .warn{color:var(--warn);font-weight:700}.checklist .mut{color:var(--muted);font-weight:600}
+  .epgrid{display:grid;grid-template-columns:repeat(4,1fr);gap:10px}
+  .ep{border:1px solid var(--border);border-radius:var(--radius);overflow:hidden;background:#fff}
+  .ep .im{position:relative;aspect-ratio:16/9;background:#111}
+  .ep .im img{width:100%;height:100%;object-fit:cover;display:block}
+  .ep .badges{position:absolute;left:5px;bottom:5px;display:flex;gap:4px;flex-wrap:wrap}
+  .ep .badges .badge{font-size:9px;padding:1px 6px;border:0}
+  .ep .meta{display:flex;align-items:center;gap:4px;padding:6px 8px;font-size:11px}
+  .ep .meta .grow{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--muted)}
+  .ep .meta .epn{font-weight:700;color:var(--text)}
+  .prog{height:6px;background:#e4e4e7;border-radius:99px;overflow:hidden}
+  .prog i{display:block;height:100%;background:var(--primary);width:0%;transition:width .3s}
+  .twocol{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+  .toggle{position:relative;width:38px;height:22px;flex:none}
+  .toggle input{opacity:0;width:100%;height:100%;position:absolute;margin:0;cursor:pointer;z-index:2}
+  .toggle i{position:absolute;inset:0;background:#d4d4d8;border-radius:99px;transition:.15s}
+  .toggle i:after{content:"";position:absolute;width:18px;height:18px;border-radius:99px;background:#fff;top:2px;left:2px;transition:.15s;box-shadow:0 1px 2px rgba(0,0,0,.25)}
+  .toggle input:checked + i{background:var(--primary)}
+  .toggle input:checked + i:after{left:18px}
+  table.cmp{width:100%;border-collapse:collapse;font-size:12px}
+  table.cmp th,table.cmp td{border:1px solid var(--border);padding:8px 10px;text-align:left;vertical-align:top}
+  table.cmp th{background:#fafafa}
+  .notes{font-size:12px;color:var(--muted)}
+  .modal{position:fixed;inset:0;background:rgba(0,0,0,.55);display:none;align-items:center;justify-content:center;z-index:50;padding:16px}
+  .modal.on{display:flex}
+  .modal .box{background:#fff;border-radius:10px;max-width:920px;width:100%;max-height:88vh;display:flex;flex-direction:column;overflow:hidden}
+  .modal .hd{padding:14px 16px;border-bottom:1px solid var(--border);font-weight:700}
+  .modal .bd{padding:14px 16px;overflow-y:auto}
+  .modal .ft{padding:12px 16px;border-top:1px solid var(--border);display:flex;justify-content:flex-end;gap:8px;align-items:center}
+  .vidgrid{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-top:12px}
+  .vid{border:1px solid var(--border);border-radius:6px;overflow:hidden;padding:0;background:#fff;text-align:left;position:relative}
+  .vid img{width:100%;aspect-ratio:16/9;object-fit:cover;display:block}
+  .vid .t{font-size:11px;padding:6px 8px;display:block;line-height:1.3}
+  .vid.on{border-color:var(--primary);box-shadow:inset 0 0 0 2px var(--primary)}
+  .vid .tick{position:absolute;right:6px;top:6px;width:20px;height:20px;border-radius:99px;background:var(--primary);color:#fff;display:none;align-items:center;justify-content:center;font-size:12px}
+  .vid.on .tick{display:flex}
+  .toast{position:fixed;left:50%;bottom:22px;transform:translateX(-50%) translateY(20px);background:var(--primary);color:#fff;padding:10px 16px;border-radius:8px;font-size:13px;font-weight:600;opacity:0;pointer-events:none;transition:.2s;z-index:80;max-width:90vw;text-align:center}
+  .toast.on{opacity:1;transform:translateX(-50%)}
+  .nextrow{display:flex;justify-content:space-between;align-items:center;margin-top:16px;gap:10px;flex-wrap:wrap}
+  @media(max-width:1050px){.main{grid-template-columns:1fr}.rail{position:static}.epgrid{grid-template-columns:repeat(3,1fr)}}
+  @media(max-width:700px){.stats{grid-template-columns:repeat(2,1fr)}.srcgrid,.twocol,.grid2{grid-template-columns:1fr}.templates{grid-template-columns:repeat(2,1fr)}.epgrid{grid-template-columns:repeat(2,1fr)}.vidgrid{grid-template-columns:repeat(2,1fr)}.mini{grid-template-columns:repeat(2,1fr)}}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="mock-banner"><b>MOCKUP THẢO LUẬN</b> — dữ liệu giả (ảnh mẫu), chưa nối API. Đề xuất bố cục lại tab <b>Thumbnail</b> trong BookDetail: 4 bước rõ ràng + preview dính bên phải thay vì 2 khối dài cuộn nối tiếp (Vault → Overlay).</div>
+
+  <button class="crumb">← Trở lại Thư viện</button>
+  <h1 class="book">Pháp Sư Vô Danh <span class="badge dark">Draft</span></h1>
+  <div class="sub">#42 · phap-su-vo-danh.epub · 27/12/2026 — Tab đang xem: <b>Thumbnail</b></div>
+
+  <nav class="tabbar">
+    <button type="button">Patches &amp; Export <span class="cnt">24</span></button>
+    <button type="button">Xây dựng</button>
+    <button type="button">Mục lục <span class="cnt">312</span></button>
+    <button type="button" class="on">Thumbnail</button>
+    <button type="button">AI</button>
+  </nav>
+
+  <div class="stats">
+    <div class="stat"><span style="font-size:18px">📚</span><div><div class="n">24</div><div class="l">Tập · 1 ảnh chính + 23 tập sau</div></div></div>
+    <div class="stat"><span style="font-size:18px">🖼️</span><div><div class="n">15<span style="font-size:12px;color:var(--muted)">/23</span></div><div class="l">Tập đã có ảnh Vault riêng</div></div></div>
+    <div class="stat"><span style="font-size:18px">⬆️</span><div><div class="n" style="color:var(--warn)">3</div><div class="l">Tập chờ đẩy thumbnail lên YouTube</div></div></div>
+    <div class="stat"><span style="font-size:18px">🎙️</span><div><div class="n">1280²</div><div class="l">Podcast cover: đang bật</div></div></div>
+  </div>
+
+  <div class="stepper" id="stepper">
+    <button type="button" data-go="p1" class="on"><span class="num">1</span><span><span class="t">Nguồn ảnh</span><br><span class="d">Thư viện · Upload · AI · Vault</span></span></button>
+    <button type="button" data-go="p2"><span class="num">2</span><span><span class="t">Chữ &amp; lớp phủ</span><br><span class="d">Mẫu box, font, vị trí, bóng</span></span></button>
+    <button type="button" data-go="p3"><span class="num">3</span><span><span class="t">Các tập</span><br><span class="d">Ảnh từng tập, lọc &amp; đẩy YT</span></span></button>
+    <button type="button" data-go="p4"><span class="num">4</span><span><span class="t">Podcast &amp; thương hiệu</span><br><span class="d">Ảnh bìa 1:1 · watermark/logo</span></span></button>
+  </div>
+
+  <div class="main">
+    <div>
+      <!-- PANEL 1 -->
+      <section class="card panel on" id="p1"><div class="body">
+        <h2>Nguồn ảnh nền</h2>
+        <p class="hint">Gộp 4 cách chọn nền hiện đang nằm rải rác (Option 1/2/3 trong Overlay + chọn video Vault ở panel trên) thành <b>một lựa chọn duy nhất</b>. Ảnh theo tập luôn thắng nền chung.</p>
+        <div class="srcgrid" style="margin-top:12px">
+          <button type="button" class="src on" data-src="lib"><span class="t">📁 Thư viện background <span class="badge">mặc định</span></span><span class="d">Dùng một ảnh chung cho mọi tập (trừ tập đã có ảnh riêng).</span></button>
+          <button type="button" class="src" data-src="up"><span class="t">⬆️ Upload ảnh mới</span><span class="d">Tự đổi tên file theo tên sách rồi dùng luôn làm nền chung.</span></button>
+          <button type="button" class="src" data-src="ai"><span class="t">✨ AI riêng từng tập <span class="badge ok">chống lặp ảnh</span></span><span class="d">Sinh một nền khác nhau cho mỗi tập (Pollinations, chạy nền).</span></button>
+          <button type="button" class="src" data-src="vault"><span class="t">🎬 Vault theo tập</span><span class="d">Lấy khung hình từ video MediaVault, mỗi tập một ảnh riêng.</span></button>
+        </div>
+
+        <div class="subbox" id="src-lib">
+          <h3>Chọn từ thư viện (128 ảnh)</h3>
+          <input class="field" placeholder="Gõ tên để lọc — ví dụ: phap-su…">
+          <div class="thumbs" id="bgThumbs" style="margin-top:10px"></div>
+          <p class="hint" id="bgName">Đang dùng: <b>phap-su-mac-do.jpg</b></p>
+        </div>
+
+        <div class="subbox hidden" id="src-up">
+          <h3>Upload background mới</h3>
+          <div class="drop">Kéo–thả hoặc bấm để chọn ảnh JPG / PNG / WebP<br><span style="font-size:11px">File sẽ tự đổi tên thành <b>phap-su-vo-danh.jpg</b></span></div>
+        </div>
+
+        <div class="subbox hidden" id="src-ai">
+          <h3>Ảnh nền AI riêng từng tập (miễn phí)</h3>
+          <p class="hint">Mỗi tập một nền khác nhau theo thể loại sách — hết lặp nguyên một ảnh. Tạo chạy nền vài phút, xem tiến độ ở <a href="#">Hàng đợi</a>.</p>
+          <div class="row" style="margin-top:10px">
+            <select class="field" style="width:210px"><option>Hiện thực (cinematic)</option><option>Anime</option><option>Màu nước</option><option>Sơn dầu</option><option>Fantasy art</option></select>
+            <label class="check"><input type="checkbox" checked> Chỉ patch chưa có ảnh riêng</label>
+            <button class="btn" type="button" onclick="toast('Mockup: đã xếp hàng tạo ảnh AI cho 9 patch')">✨ Tạo ảnh cho 9 patch chưa có</button>
+          </div>
+        </div>
+
+        <div class="subbox hidden" id="src-vault">
+          <h3>Video từ Vault để lấy khung hình</h3>
+          <p class="hint">Chọn nhiều video — hệ thống gán lần lượt cho các tập chưa có ảnh, thiếu thì báo để chọn thêm. Tập 1 luôn giữ ảnh chính.</p>
+          <div class="selvids" id="selVids"></div>
+          <div class="row">
+            <button class="btn" type="button" onclick="openPicker()">🎬 Chọn video từ Vault</button>
+            <label class="check"><input type="checkbox" checked> Chỉ tập chưa có ảnh Vault</label>
+            <label class="check"><input type="checkbox" checked> Gồm tập đã đăng</label>
+            <label class="check"><input type="checkbox" checked> Cập nhật luôn trên YouTube</label>
+          </div>
+          <div class="row" style="margin-top:12px;justify-content:flex-end">
+            <span class="hint" id="vaultJobHint">Sẽ tạo cho 8 tập · 3 tập đã đăng sẽ bị thay thumbnail</span>
+            <button class="btn pri" type="button" onclick="runVaultJob()">Tạo thumbnail cho 8 tập</button>
+          </div>
+        </div>
+
+        <div class="precedence">
+          <span class="prec"><b>① Tập có ảnh Vault/AI</b>dùng ảnh riêng của tập</span><span class="arrow">→ thắng →</span>
+          <span class="prec"><b>② Nền chung</b>của sách (mục này)</span><span class="arrow">→ không có mới dùng →</span>
+          <span class="prec"><b>③ Tập 1</b>luôn là ảnh chính của sách</span>
+        </div>
+
+        <div class="nextrow"><span class="hint">Bước 1/4 — xong thì sang chữ &amp; lớp phủ.</span><button class="btn pri" type="button" data-next="p2">Tiếp: Chữ &amp; lớp phủ →</button></div>
+      </div></section>
+
+      <!-- PANEL 2 -->
+      <section class="card panel" id="p2"><div class="body">
+        <h2>Chữ &amp; lớp phủ (overlay)</h2>
+        <p class="hint">Một lớp chữ đang bật. Bấm vào <code>{…}</code> để chèn biến vào nội dung — preview bên phải cập nhật ngay.</p>
+        <div class="chips" style="margin:10px 0">
+          <button class="chip" type="button" data-ins="{episode}"><code>{episode}</code> số tập</button>
+          <button class="chip" type="button" data-ins="{book_title}"><code>{book_title}</code> tên sách</button>
+          <button class="chip" type="button" data-ins="{patch_name}"><code>{patch_name}</code> tên patch</button>
+        </div>
+        <label class="lbl">Nội dung chữ</label>
+        <input class="field" id="layerText" value="Tập {episode}">
+
+        <label class="lbl" style="margin-top:16px">Mẫu box nổi bật</label>
+        <div class="templates" id="tpls">
+          <button type="button" class="tpl on" data-tpl="vang"><span class="sw" style="background:#facc15;color:#111">Aa</span><span class="n">Vàng nổi bật</span><span class="d">Cambria · 86 · Top/Left</span></button>
+          <button type="button" class="tpl" data-tpl="den"><span class="sw" style="background:#111;color:#fff">Aa</span><span class="n">Điện ảnh</span><span class="d">Nền đen đậm + bóng</span></button>
+          <button type="button" class="tpl" data-tpl="trong"><span class="sw" style="background:transparent;border:1px dashed #a1a1aa;color:#18181b">Aa</span><span class="n">Trong suốt</span><span class="d">Không box, chữ + viền</span></button>
+          <button type="button" class="tpl" data-tpl="do"><span class="sw" style="background:#dc2626;color:#fff">Aa</span><span class="n">Đỏ nổi bật</span><span class="d">Tông mạnh, dễ đọc</span></button>
+        </div>
+
+        <div class="grid2" style="margin-top:16px">
+          <div>
+            <label class="lbl">Vị trí</label>
+            <div class="posgrid" id="posGrid">
+              <button type="button" data-pos="tl" class="on"><i></i></button><button type="button" data-pos="tc"><i></i></button><button type="button" data-pos="tr"><i></i></button>
+              <button type="button" data-pos="ml"><i></i></button><button type="button" data-pos="mc"><i></i></button><button type="button" data-pos="mr"><i></i></button>
+              <button type="button" data-pos="bl"><i></i></button><button type="button" data-pos="bc"><i></i></button><button type="button" data-pos="br"><i></i></button>
+            </div>
+          </div>
+          <div style="display:grid;gap:12px;align-content:start">
+            <div><label class="lbl">Font</label><select class="field" id="fontSel"><option value="cambria">Cambria</option><option value="arial">Arial Bold</option><option value="serif">Times New Roman</option></select></div>
+            <div><label class="lbl">Cỡ chữ <span class="h" id="sizeHint">86</span></label><input type="range" id="sizeRange" min="44" max="140" value="86"></div>
+            <div><label class="lbl">Kiểu chữ</label><select class="field" id="transSel"><option value="none">Giữ nguyên</option><option value="upper">CHỮ HOA</option><option value="title">Viết Hoa Từng Từ</option></select></div>
+          </div>
+        </div>
+
+        <details class="adv">
+          <summary>Nâng cao — viền chữ, đổ bóng, box nền, lề &amp; lệch vị trí ▾</summary>
+          <div class="in">
+            <div class="mini">
+              <div><label class="lbl">Viền chữ</label><input class="field" type="number" value="0" min="0" max="20"></div>
+              <div><label class="lbl">Màu viền</label><input class="field" type="color" value="#000000"></div>
+              <div><label class="lbl">Khoảng dòng</label><input class="field" type="number" value="8"></div>
+              <div><label class="lbl">Lề (margin)</label><input class="field" type="number" value="40"></div>
+              <div><label class="lbl">Lệch X</label><input class="field" type="number" value="0"></div>
+              <div><label class="lbl">Lệch Y</label><input class="field" type="number" value="0"></div>
+              <div><label class="lbl">Độ mờ box</label><input class="field" type="number" value="96" min="0" max="100"></div>
+              <div><label class="lbl">Bo góc box</label><input class="field" type="number" value="10"></div>
+              <div><label class="lbl">Độ lệch bóng</label><input class="field" type="number" value="0"></div>
+            </div>
+            <div class="row" style="margin-top:12px">
+              <label class="check"><input type="checkbox"> Đổ bóng</label>
+              <label class="check"><input type="checkbox" checked> Hiện box nền</label>
+              <label class="check"><input type="checkbox"> Lớp thứ hai: tên sách ở góc dưới</label>
+            </div>
+            <p class="hint" style="margin-top:10px">Hiện tại các ô này chiếm trọn một lưới lớn ngay trong form chính — đề xuất thu vào mục nâng cao đóng/mở, chỉ hiện khi cần.</p>
+          </div>
+        </details>
+
+        <div class="row" style="margin-top:14px">
+          <span class="badge dark">Lớp 1 · Tập {"{episode}"}</span>
+          <button class="btn sm" type="button" onclick="toast('Mockup: nhân bản lớp')">⧉ Nhân bản</button>
+          <button class="btn sm" type="button" onclick="toast('Mockup: sẽ thêm lớp chữ trống')">+ Thêm lớp chữ</button>
+          <span class="hint">Nhiều lớp xếp chồng theo thứ tự dưới → trên</span>
+        </div>
+
+        <div class="nextrow"><span class="hint">Bước 2/4 — preview đã đúng ý thì xem từng tập.</span><button class="btn pri" type="button" data-next="p3">Tiếp: Các tập →</button></div>
+      </div></section>
+
+      <!-- PANEL 3 -->
+      <section class="card panel" id="p3"><div class="body">
+        <div class="row" style="justify-content:space-between">
+          <div><h2 style="margin:0">Thumbnail từng tập</h2><p class="hint" style="margin:2px 0 0">Kết quả Vault/AI + nền chung, lọc theo trạng thái để xử lý nhanh.</p></div>
+          <button class="btn sm" type="button" onclick="toast('Mockup: sẽ xác nhận rồi cập nhật 3 video trên YouTube')">⬆ Cập nhật 3 lên YouTube</button>
+        </div>
+
+        <div id="jobBox" class="hidden" style="margin-top:12px;border:1px solid var(--border);border-radius:6px;padding:10px 12px">
+          <div class="row" style="justify-content:space-between"><span id="jobText" style="font-size:12px;font-weight:600">Đang lấy khung hình…</span><span class="hint" id="jobCount">0/8</span></div>
+          <div class="prog" style="margin-top:8px"><i id="jobBar"></i></div>
+        </div>
+
+        <div class="row" style="margin:12px 0">
+          <button class="chip on" type="button" data-f="all">Tất cả (24)</button>
+          <button class="chip" type="button" data-f="missing">Chưa có Vault (8)</button>
+          <button class="chip" type="button" data-f="pending">Chờ đẩy YouTube (3)</button>
+          <button class="chip" type="button" data-f="pub">Đã đăng</button>
+          <input class="field" id="epSearch" placeholder="Tìm số tập…" style="width:130px;margin-left:auto">
+        </div>
+        <div class="epgrid" id="epGrid"></div>
+        <p class="hint" style="margin-top:12px">Trên mỗi thẻ: <b>⇄</b> đổi ảnh Vault khác · <b>×</b> bỏ ảnh riêng về nền chung. Tập 1 khoá vì luôn là ảnh chính. Hover xem tên video nguồn.</p>
+        <div class="nextrow"><span class="hint">Bước 3/4</span><button class="btn pri" type="button" data-next="p4">Tiếp: Podcast &amp; thương hiệu →</button></div>
+      </div></section>
+
+      <!-- PANEL 4 -->
+      <section class="card panel" id="p4"><div class="body">
+        <div class="twocol">
+          <div style="border:1px solid var(--border);border-radius:var(--radius);padding:14px">
+            <div class="row" style="justify-content:space-between"><h2 style="margin:0">Ảnh bìa Podcast (1:1)</h2><label class="toggle"><input type="checkbox" id="podTgl" checked><i></i></label></div>
+            <p class="hint">Dùng chung artwork với thumbnail, chỉ khác khung cắt vuông. Chỉ đẩy lên khi bật Podcast ở Cấu hình → YouTube.</p>
+            <div id="podCtl" style="display:grid;gap:12px;margin-top:12px">
+              <div><label class="lbl">Tâm cắt ngang <span class="h" id="fxH">50%</span></label><input type="range" id="fx" min="0" max="100" value="50"></div>
+              <div><label class="lbl">Tâm cắt dọc <span class="h" id="fyH">50%</span></label><input type="range" id="fy" min="0" max="100" value="50"></div>
+              <div><label class="lbl">Kích thước</label><select class="field"><option>1280×1280 px</option><option>800×800 px</option><option>3000×3000 px</option></select></div>
+            </div>
+          </div>
+          <div style="border:1px solid var(--border);border-radius:var(--radius);padding:14px">
+            <div class="row" style="justify-content:space-between"><h2 style="margin:0">Thương hiệu (Branding)</h2><span class="badge warn" id="brandBadge">Đang kế thừa toàn cục</span></div>
+            <p class="hint">Watermark + logo áp cho thumbnail, podcast và video tuỳ mục tiêu.</p>
+            <div style="background:#fafafa;border:1px solid var(--border);border-radius:6px;padding:10px 12px;font-size:12px;margin-top:12px;display:grid;gap:4px">
+              <span>Watermark: <b>"ThuyThu Audio"</b></span><span>Logo: <b>logo-trang.png</b> (góc phải dưới)</span><span>Áp dụng: <b>Thumbnail · Podcast</b></span>
+            </div>
+            <div class="row" style="margin-top:12px">
+              <button class="btn" type="button" id="brandBtn" onclick="customBrand()">Tùy chỉnh riêng sách này</button>
+              <button class="btn hidden" type="button" id="brandReset" onclick="inheritBrand()">Về mặc định toàn cục</button>
+            </div>
+            <p class="hint" id="brandNote">Đổi sang tùy chỉnh mới sửa được watermark/logo ở đây; lưu sẽ tự tạo lại thumbnail.</p>
+          </div>
+        </div>
+        <p class="hint" style="margin-top:14px">Hai mục này ít dùng nên gom ở bước cuối — hiện tại Podcast và Branding là hai khối dài nằm giữa các lớp chữ, phải cuộn qua hết form overlay mới tới được.</p>
+      </div></section>
+    </div>
+
+    <!-- RIGHT RAIL -->
+    <aside class="rail">
+      <div class="card">
+        <div class="preview">
+          <img class="bg" id="pvBg" src="https://picsum.photos/seed/phapsu-bg/640/360" alt="">
+          <div class="pbox" id="pvBox" style="top:14px;left:14px">Tập 12</div>
+          <span class="badge srcbadge" id="pvSrc">Nền chung · phap-su-mac-do.jpg</span>
+        </div>
+        <div class="body" style="padding:12px 14px">
+          <div class="row" style="justify-content:space-between">
+            <span style="font-size:12px;font-weight:700">Xem trước</span>
+            <span class="row" style="gap:4px">
+              <button class="chip on" type="button" data-ep="1" data-seed="phapsu-bg">Tập 1</button>
+              <button class="chip" type="button" data-ep="12" data-seed="phapsu-bg">Tập 12</button>
+              <button class="chip" type="button" data-ep="18" data-seed="vault18">Tập 18 · Vault</button>
+            </span>
+          </div>
+          <div class="podmini" style="margin-top:14px;border-top:1px solid var(--border);padding-top:12px">
+            <div class="sq"><img id="pvPod" src="https://picsum.photos/seed/phapsu-bg/300/300" alt=""></div>
+            <div><div style="font-size:12px;font-weight:700">Podcast 1:1</div><div class="hint" id="podState">Bật · 1280×1280 · cắt từ ảnh trên</div></div>
+          </div>
+          <ul class="checklist">
+            <li><span>Nền chung</span><span class="ok">phap-su-mac-do.jpg ✓</span></li>
+            <li><span>Lớp chữ</span><span class="ok">Tập {"{episode}"} ✓</span></li>
+            <li><span>Ảnh Vault theo tập</span><span class="mut">15/23</span></li>
+            <li><span>Chờ đẩy lên YouTube</span><span class="warn">3 tập</span></li>
+            <li><span>Podcast cover</span><span class="ok" id="podChk">Bật ✓</span></li>
+            <li><span>Branding</span><span class="mut" id="brandChk">Kế thừa toàn cục</span></li>
+          </ul>
+        </div>
+      </div>
+      <div class="card"><div class="body" style="display:grid;gap:8px">
+        <button class="btn pri" type="button" style="justify-content:center;height:38px" onclick="toast('Mockup: lưu cấu hình + đưa 24 thumbnail vào hàng đợi tạo lại')">Lưu &amp; tạo lại toàn bộ thumbnail</button>
+        <button class="btn" type="button" style="justify-content:center" onclick="toast('Mockup: chỉ lưu cấu hình, chưa tạo lại')">Chỉ lưu cấu hình</button>
+        <p class="hint" style="margin:0">Hành động chính đặt cố định ở đây — thay vì nút Lưu nằm cuối trang dài như hiện tại.</p>
+      </div></div>
+    </aside>
+  </div>
+
+  <section class="card" style="margin-top:16px"><div class="body">
+    <h2>Đề xuất thay đổi so với hiện tại</h2>
+    <table class="cmp" style="margin-top:10px">
+      <tr><th style="width:28%">Hiện tại</th><th style="width:36%">Đề xuất trong mockup này</th><th>Lợi ích</th></tr>
+      <tr><td>Vault ở trên, Overlay ở dưới nối tiếp; preview là dải ảnh nhỏ ở giữa, phải cuộn qua lại</td><td>Preview lớn dính bên phải mọi lúc; nội dung chia 4 bước bằng stepper</td><td>Thấy ngay kết quả khi chỉnh chữ/mẫu/nền, không mất vị trí cuộn</td></tr>
+      <tr><td>Nền chọn theo “Option 1/2/3” + chọn video Vault là một khối riêng ở panel trên</td><td>Gộp thành 1 lựa chọn “Nguồn ảnh”: Thư viện / Upload / AI / Vault, kèm sơ đồ ưu tiên</td><td>Hiểu rõ tập nào ăn ảnh riêng, tập nào ăn nền chung</td></tr>
+      <tr><td>Lưới tập của Vault không lọc được, lẫn nền chung với ảnh Vault</td><td>Lưới có lọc (chưa Vault / chờ đẩy / đã đăng) + tìm số tập + badge trạng thái</td><td>Xử lý nhanh phần còn thiếu và phần chờ đẩy YouTube</td></tr>
+      <tr><td>Podcast và Branding xen giữa các layer; nút Lưu ở tận cuối trang</td><td>Gom vào bước 4 “Podcast &amp; thương hiệu”; nút Lưu &amp; tạo lại cố định ở rail phải</td><td>Form chính ngắn gọn; thao tác cuối luôn tới tay</td></tr>
+      <tr><td>Chỉnh layer mở tung toàn bộ ô số (viền, bóng, lề…)</td><td>Chỉ giữ ô hay dùng ở ngoài; phần còn lại thu vào “Nâng cao”</td><td>Người dùng mới không bị ngập ô nhập liệu</td></tr>
+    </table>
+    <p class="notes" style="margin-top:12px"><b>Cần anh chốt:</b> (1) Chia 4 bước bằng stepper như trên, hay vẫn một trang cuộn nhưng có preview dính? (2) Có đồng ý gộp “Chọn video Vault” vào Nguồn ảnh, để lưới tập chỉ làm nơi kiểm tra/kết quả? (3) Podcast + Branding gom một bước cuối có ổn không?</p>
+  </div></section>
+</div>
+
+<div class="modal" id="picker">
+  <div class="box">
+    <div class="hd">Chọn video từ Vault <span class="hint" style="font-weight:400">— lấy khung hình làm thumbnail từng tập</span></div>
+    <div class="bd">
+      <input class="field" placeholder="Tìm tiêu đề, tác giả…">
+      <p class="hint" id="pickWarn" style="margin:10px 0 0;color:var(--warn)"></p>
+      <div class="vidgrid" id="vidGrid"></div>
+    </div>
+    <div class="ft"><span class="hint" id="pickCount" style="margin-right:auto">Chưa chọn video nào</span><button class="btn" type="button" onclick="closePicker()">Hủy</button><button class="btn pri" type="button" id="pickOk" onclick="confirmPicker()" disabled>Dùng 0 video</button></div>
+  </div>
+</div>
+<div class="toast" id="toast"></div>
+
+<script>
+const $=s=>document.querySelector(s), $$=s=>[...document.querySelectorAll(s)];
+let toastT; function toast(m){const t=$('#toast');t.textContent=m;t.classList.add('on');clearTimeout(toastT);toastT=setTimeout(()=>t.classList.remove('on'),2600)}
+// Stepper
+function go(id){$$('.panel').forEach(p=>p.classList.toggle('on',p.id===id));$$('#stepper button').forEach(b=>b.classList.toggle('on',b.dataset.go===id));window.scrollTo({top:0,behavior:'smooth'})}
+$$('#stepper button').forEach(b=>b.onclick=()=>go(b.dataset.go));
+$$('[data-next]').forEach(b=>b.onclick=()=>go(b.dataset.next));
+// Sources
+$$('.src').forEach(b=>b.onclick=()=>{$$('.src').forEach(x=>x.classList.toggle('on',x===b));['lib','up','ai','vault'].forEach(k=>$('#src-'+k).classList.toggle('hidden',k!==b.dataset.src));
+  const lbl={lib:'Nền chung · phap-su-mac-do.jpg',up:'Nền chung · ảnh vừa upload',ai:'AI riêng từng tập',vault:'Vault: khung hình theo tập'}[b.dataset.src];$('#pvSrc').textContent=lbl;});
+// Library thumbs
+const bgs=[['phap-su-mac-do.jpg','phapsu-bg'],['kiem-hiep-son.jpg','kiemhiep'],['nu-tuong.jpg','nutuong'],['huyen-huyen.jpg','huyenhuyen'],['do-thi.jpg','dothi'],['co-trang.jpg','cotrang']];
+$('#bgThumbs').innerHTML=bgs.map((b,i)=>`<button type="button" class="thumb ${i===0?'on':''}" data-name="${b[0]}" data-seed="${b[1]}"><img src="https://picsum.photos/seed/${b[1]}/300/169" alt=""><span>${b[0]}</span></button>`).join('');
+let curBg='phap-su-mac-do.jpg';
+function setBg(seed,name){$('#pvBg').src=`https://picsum.photos/seed/${seed}/640/360`;$('#pvPod').src=`https://picsum.photos/seed/${seed}/300/300`;curBg=name;$('#bgName').innerHTML='Đang dùng: <b>'+name+'</b>';$('#pvSrc').textContent='Nền chung · '+name}
+$$('#bgThumbs .thumb').forEach(t=>t.onclick=()=>{$$('#bgThumbs .thumb').forEach(x=>x.classList.toggle('on',x===t));setBg(t.dataset.seed,t.dataset.name)});
+// Vault picker
+const vids=[['Phố cổ về đêm','phapsu-v1',''],['Mưa rào đầu hạ','phapsu-v2','Dọc'],['Giang hồ đêm','phapsu-v3',''],['Hoàng hôn sông','phapsu-v4','Đã dùng ở sách này'],['Chợ nổi sớm','phapsu-v5',''],['Đường rừng','phapsu-v6','Nét thấp'],['Bến cảng mờ sương','phapsu-v7',''],['Phòng trà cũ','phapsu-v8','Dọc']];
+const picked=new Set([0,1,2]);
+$('#vidGrid').innerHTML=vids.map((v,i)=>`<button type="button" class="vid ${picked.has(i)?'on':''}" data-i="${i}"><img src="https://picsum.photos/seed/${v[1]}/360/203" alt=""><span class="tick">✓</span><span class="t"><b>${v[0]}</b>${v[2]?`<br><span class="badge warn" style="font-size:9px">${v[2]}</span>`:''}</span></button>`).join('');
+function renderSel(){$('#selVids').innerHTML=[...picked].map(i=>`<span class="selvid"><img src="https://picsum.photos/seed/${vids[i][1]}/224/126" alt=""><button type="button" data-rm="${i}" aria-label="Bỏ">×</button></span>`).join('')||'<span class="hint">Chưa chọn video nào — bấm “Chọn video từ Vault”.</span>';
+  $$('#selVids [data-rm]').forEach(b=>b.onclick=()=>{picked.delete(+b.dataset.rm);syncPick()});
+  const n=picked.size;$('#pickCount').textContent=n?`Đã chọn ${n} video`:'Chưa chọn video nào';$('#pickOk').disabled=!n;$('#pickOk').textContent=`Dùng ${n} video`;
+  $('#pickWarn').textContent=[...picked].some(i=>vids[i][2]==='Dọc')?'Có video dọc — sẽ bị cắt trên/dưới khi làm thumbnail 16:9.':'';}
+function syncPick(){$$('#vidGrid .vid').forEach(el=>el.classList.toggle('on',picked.has(+el.dataset.i)));renderSel()}
+$$('#vidGrid .vid').forEach(el=>el.onclick=()=>{const i=+el.dataset.i;picked.has(i)?picked.delete(i):picked.add(i);syncPick()});
+function openPicker(){$('#picker').classList.add('on')} function closePicker(){$('#picker').classList.remove('on')}
+function confirmPicker(){renderSel();closePicker();toast(`Mockup: đã chọn ${picked.size} video từ Vault`)}
+renderSel(); syncPick();
+// Vault job demo
+function runVaultJob(){go('p3');const box=$('#jobBox');box.classList.remove('hidden');let n=0;const total=8;$('#jobText').textContent='Đang lấy khung hình từ Vault…';
+  const iv=setInterval(()=>{n++;$('#jobBar').style.width=(n/total*100)+'%';$('#jobCount').textContent=n+'/'+total;if(n===4)$('#jobText').textContent='Đang tạo thumbnail (chèn chữ/branding)…';if(n>=total){clearInterval(iv);$('#jobText').textContent='Xong lượt tạo gần nhất — 8 tập đã có ảnh Vault · 1 tập đẩy YouTube lỗi';toast('Mockup: job Vault xong (demo)');setTimeout(()=>box.classList.add('hidden'),3500)}},450);}
+// Preview: episode + text render
+let curEp=12, rawText='Tập {episode}';
+function renderText(){let t=rawText.replaceAll('{episode}',curEp).replaceAll('{book_title}','Pháp Sư Vô Danh').replaceAll('{patch_name}','Tập '+curEp);
+  const tr=$('#transSel').value; if(tr==='upper')t=t.toUpperCase(); if(tr==='title')t=t.replace(/\w\S*/g,w=>w[0].toUpperCase()+w.slice(1).toLowerCase());
+  $('#pvBox').textContent=t;}
+$$('#pvBox'); $('#layerText').addEventListener('input',e=>{rawText=e.target.value;renderText()});
+$('#transSel').addEventListener('change',renderText);
+$$('[data-ins]').forEach(c=>c.onclick=()=>{rawText+=c.dataset.ins;$('#layerText').value=rawText;renderText()});
+$$('[data-ep]').forEach(c=>c.onclick=()=>{$$('[data-ep]').forEach(x=>x.classList.toggle('on',x===c));curEp=+c.dataset.ep;setBg(c.dataset.seed,curBg);renderText();
+  $('#pvSrc').textContent=c.dataset.ep==='18'?'Vault · tập 18':('Nền chung · '+curBg);});
+// Templates + position + font
+const TPL={vang:{bg:'rgba(250,204,21,.96)',color:'#111111',shadow:'none'},den:{bg:'rgba(0,0,0,.78)',color:'#ffffff',shadow:'2px 2px 0 rgba(0,0,0,.6)'},trong:{bg:'transparent',color:'#18181b',shadow:'1px 1px 0 #fff,-1px -1px 0 #fff'},do:{bg:'rgba(220,38,38,.95)',color:'#ffffff',shadow:'none'}};
+$$('#tpls .tpl').forEach(b=>b.onclick=()=>{$$('#tpls .tpl').forEach(x=>x.classList.toggle('on',x===b));const t=TPL[b.dataset.tpl],box=$('#pvBox');box.style.background=t.bg;box.style.color=t.color;box.style.textShadow=t.shadow;box.style.border=b.dataset.tpl==='trong'?'2px solid #18181b':'none';});
+const POS={tl:{top:'14px',left:'14px',transform:'none'},tc:{top:'14px',left:'50%',transform:'translateX(-50%)'},tr:{top:'14px',right:'14px',left:'auto',transform:'none'},ml:{top:'50%',left:'14px',transform:'translateY(-50%)'},mc:{top:'50%',left:'50%',transform:'translate(-50%,-50%)'},mr:{top:'50%',right:'14px',left:'auto',transform:'translateY(-50%)'},bl:{bottom:'14px',left:'14px',transform:'none'},bc:{bottom:'14px',left:'50%',transform:'translateX(-50%)'},br:{bottom:'14px',right:'14px',left:'auto',transform:'none'}};
+function setPos(k){const p=POS[k],box=$('#pvBox');box.style.top='';box.style.bottom='';box.style.left='';box.style.right='';Object.assign(box.style,p);$$('#posGrid button').forEach(x=>x.classList.toggle('on',x.dataset.pos===k))}
+$$('#posGrid button').forEach(b=>b.onclick=()=>setPos(b.dataset.pos));
+$('#fontSel').addEventListener('change',e=>{$('#pvBox').style.fontFamily={cambria:"Cambria,Georgia,serif",arial:"Arial,sans-serif",serif:"'Times New Roman',serif"}[e.target.value]});
+$('#sizeRange').addEventListener('input',e=>{$('#sizeHint').textContent=e.target.value;$('#pvBox').style.fontSize=(e.target.value/3)+'px'});
+// Podcast + branding
+$('#podTgl').addEventListener('change',e=>{const on=e.target.checked;$('#podCtl').style.opacity=on?1:.4;$('#podState').textContent=on?'Bật · 1280×1280 · cắt từ ảnh trên':'Đang tắt';$('#podChk').textContent=on?'Bật ✓':'Tắt';$('#podChk').className=on?'ok':'mut'});
+$('#fx').addEventListener('input',e=>{$('#fxH').textContent=e.target.value+'%';$('#pvPod').style.objectPosition=e.target.value+'% center'});
+$('#fy').addEventListener('input',e=>{$('#fyH').textContent=e.target.value+'%';$('#pvPod').style.objectPosition='center '+e.target.value+'%'});
+function customBrand(){$('#brandBadge').textContent='Tùy chỉnh riêng sách này';$('#brandBadge').className='badge ok';$('#brandBtn').classList.add('hidden');$('#brandReset').classList.remove('hidden');$('#brandChk').textContent='Tùy chỉnh riêng';toast('Mockup: đã chuyển branding sang tùy chỉnh')}
+function inheritBrand(){$('#brandBadge').textContent='Đang kế thừa toàn cục';$('#brandBadge').className='badge warn';$('#brandBtn').classList.remove('hidden');$('#brandReset').classList.add('hidden');$('#brandChk').textContent='Kế thừa toàn cục';toast('Mockup: đã về mặc định toàn cục')}
+// Episodes grid
+const EPS=[{n:1,s:'main',seed:'ep1',t:'Ảnh chính của sách'},{n:2,s:'vault-pub',seed:'ep2',t:'Phố cổ về đêm'},{n:3,s:'vault-pend',seed:'ep3',t:'Mưa rào đầu hạ'},{n:4,s:'common',seed:'phapsu-bg',t:'Nền chung'},{n:5,s:'vault-pub',seed:'ep5',t:'Giang hồ đêm'},{n:6,s:'vault-pend',seed:'ep6',t:'Hoàng hôn sông'},{n:7,s:'common',seed:'phapsu-bg',t:'Nền chung'},{n:8,s:'vault-pub',seed:'ep8',t:'Chợ nổi sớm'},{n:9,s:'common',seed:'phapsu-bg',t:'Nền chung'},{n:10,s:'vault-pend',seed:'ep10',t:'Đường rừng'},{n:11,s:'vault-pub',seed:'ep11',t:'Bến cảng mờ sương'},{n:12,s:'common',seed:'phapsu-bg',t:'Nền chung'}];
+const BADGE={'main':['Ảnh chính','dark'],'vault-pub':['Vault · đã đăng','ok'],'vault-pend':['Vault · chờ đẩy','warn'],'common':['Nền chung','mut'],'ai':['AI riêng','ok']};
+let fFilter='all';
+function renderEps(){const q=($('#epSearch').value||'').trim();$('#epGrid').innerHTML=EPS.filter(e=>{const st=e.s;
+  const okF=fFilter==='all'||(fFilter==='missing'&&st==='common')||(fFilter==='pending'&&st==='vault-pend')||(fFilter==='pub'&&(st==='vault-pub'||st==='main'));
+  return okF&&(!q||String(e.n).includes(q))}).map(e=>{const b=BADGE[e.s];return `<div class="ep"><div class="im" title="${e.t}"><img src="https://picsum.photos/seed/${e.seed}/320/180" alt=""><span class="badges"><span class="badge ${b[1]}">${b[0]}</span></span></div><div class="meta"><span class="epn">Tập ${e.n}</span><span class="grow">${e.t}</span>${e.s==='main'?'<span class="hint">🔒</span>':`<button class="iconbtn" title="Đổi ảnh khác" onclick="toast('Mockup: đổi khung hình tập ${e.n}')">⇄</button><button class="iconbtn" title="Về nền chung" onclick="clearEp(${e.n})">×</button>`}</div></div>`}).join('')||'<p class="hint">Không có tập nào khớp bộ lọc.</p>'}
+function clearEp(n){const e=EPS.find(x=>x.n===n);e.s='common';e.seed='phapsu-bg';e.t='Nền chung';renderEps();toast(`Tập ${n}: đã bỏ ảnh riêng, về nền chung (mockup)`)}
+$$('[data-f]').forEach(c=>c.onclick=()=>{$$('[data-f]').forEach(x=>x.classList.toggle('on',x===c));fFilter=c.dataset.f;renderEps()});
+$('#epSearch').addEventListener('input',renderEps);
+renderEps(); renderText(); setPos('tl');
+</script>
+</body>
+</html>

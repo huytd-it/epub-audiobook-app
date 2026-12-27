@@ -449,3 +449,43 @@ def test_local_non_zerotts_engine_stays_strictly_sequential_even_with_high_concu
     assert repository.get_patch(conn, patch_id).status == "done"
     # worker_engine was NOT called because parallelism was forced to 1
     assert len(worker_engine_called) == 0
+
+
+@pytest.mark.parametrize("write_chunk_files", [True, False])
+def test_patch_longer_than_youtube_allows_is_fatal_and_writes_no_audio(tmp_path, monkeypatch, write_chunk_files):
+    from app import audio_merge
+
+    conn = db.connect(str(tmp_path / "long.db"))
+    db.init_schema(conn)
+    patch_id = _book_with_patch(conn)
+    monkeypatch.setattr(audiobook_tts, "get_engine", lambda *a, **k: _FakeEngine())
+    monkeypatch.setattr(settings, "tts_write_chunk_files", write_chunk_files)
+    monkeypatch.setattr(audio_merge, "YOUTUBE_MAX_SECONDS", 0.05)
+    ctx, _ = _ctx(conn, patch_id=patch_id)
+
+    with pytest.raises(JobFatalError, match="YouTube"):
+        audiobook_tts.handle(ctx)
+
+    patch = repository.get_patch(conn, patch_id)
+    assert patch.status == "failed"
+    assert "YouTube" in patch.error_message
+    assert not repository.get_patch_audio_path(1, 0).exists()
+
+
+def test_too_long_patch_is_refused_from_cached_chunks_without_synthesizing(tmp_path, monkeypatch):
+    from app import audio_merge
+
+    conn = db.connect(str(tmp_path / "cached.db"))
+    db.init_schema(conn)
+    patch_id = _book_with_patch(conn)
+    engine = _FakeEngine()
+    monkeypatch.setattr(audiobook_tts, "get_engine", lambda *a, **k: engine)
+    monkeypatch.setattr(settings, "tts_write_chunk_files", True)
+    monkeypatch.setattr(audio_merge, "YOUTUBE_MAX_SECONDS", 0.05)
+    for _ in range(2):
+        ctx, job_id = _ctx(conn, patch_id=patch_id)
+        with pytest.raises(JobFatalError):
+            audiobook_tts.handle(ctx)
+        store.fail(conn, job_id, "quá dài", fatal=True, worker_id="w")
+    # Lần hai chặn ngay từ chunk đã có trong kho.
+    assert len(engine.calls) == 1

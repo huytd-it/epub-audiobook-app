@@ -9,9 +9,11 @@ file thật (cùng cách ffprobe làm)."""
 from __future__ import annotations
 
 import struct
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
+import numpy as np
 import soundfile as sf
 
 # libsndfile kẹp số frame ở đây khi header WAV không còn mô tả nổi kích thước file.
@@ -92,3 +94,36 @@ def audio_info(path: str | Path) -> AudioInfo:
 
 def audio_duration(path: str | Path) -> float:
     return audio_info(path).duration
+
+
+def wav_format(frames: int, channels: int, bytes_per_sample: int = 2) -> str:
+    """Định dạng ``soundfile`` để ghi chừng này frame: RF64 (trường size 64-bit) khi
+    WAV thường không mô tả nổi, còn lại vẫn là WAV thường."""
+    # Chừa chỗ cho các chunk header đứng trước phần data.
+    return "RF64" if frames * channels * bytes_per_sample + 1024 > RIFF_MAX_BYTES else "WAV"
+
+
+def read_blocks(path: str | Path, block_frames: int) -> Iterator[np.ndarray]:
+    """Đọc tuần tự toàn bộ audio thành các khối float32.
+
+    WAV PCM_16 > 4 GiB có header tràn được đọc thẳng từ phần data: libsndfile dừng
+    ở số frame ghi trong header nên sẽ bỏ mất phần đuôi."""
+    path = Path(path)
+    with sf.SoundFile(str(path)) as source:
+        frames, channels = audio_info(path).frames, source.channels
+        if frames <= source.frames or source.subtype != "PCM_16":
+            while True:
+                block = source.read(frames=block_frames, dtype="float32")
+                if block.size == 0:
+                    return
+                yield block
+    with path.open("rb") as fh:
+        fh.seek(_wav_data_offset(path))
+        remaining = frames
+        while remaining > 0:
+            raw = np.fromfile(fh, dtype="<i2", count=min(block_frames, remaining) * channels)
+            if raw.size == 0:
+                return
+            block = raw.astype(np.float32) / 32768.0
+            remaining -= raw.size // channels
+            yield block.reshape(-1, channels) if channels > 1 else block

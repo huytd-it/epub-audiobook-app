@@ -78,8 +78,11 @@ export function PhotosPage() {
 
   const currentFolder = folders.find((item) => item.name === folder);
   const pageCount = Math.max(1, Math.ceil(total / PAGE_SIZE));
-  const fileUrl = (name: string) =>
-    `/photos/file/${encodeURIComponent(name)}${folder ? `?folder=${encodeURIComponent(folder)}` : ""}`;
+  // Dấu ngày sửa: tải lên đè cùng tên thì ảnh xem trước phải đổi theo.
+  const fileUrl = (name: string) => {
+    const modified = items.find((item) => item.name === name)?.modified;
+    return `/photos/file/${encodeURIComponent(name)}?${new URLSearchParams({ folder, v: String(modified ?? "") })}`;
+  };
 
   const handleUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     if (!e.target.files || e.target.files.length === 0) return;

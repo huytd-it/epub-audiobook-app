@@ -264,3 +264,40 @@ def test_patch_actions_change_clear_and_serve_the_thumbnail(client, tmp_path):
     assert not image_overlay.is_vault_thumbnail(path)
     first = client.post(f"/books/{book_id}/patches/{ids[0]}/vault-thumb", json={"action": "next"})
     assert first.status_code == 400
+
+def test_frames_per_video_multiplies_by_targets():
+    # Hệ số nhân theo số tập đích: 4 tập ×3 trên 2 video -> ceil(12/2)=6 khung/video.
+    assert vault_thumbs.frames_per_video(4, 2) == 2
+    assert vault_thumbs.frames_per_video(4, 2, 3) == 6
+    assert vault_thumbs.frames_per_video(4, 2, 12) == 24
+    assert vault_thumbs.frames_per_video(0, 0, 6) == 0
+
+
+def test_candidate_images_put_current_first_and_exclude_other_patches(conn, tmp_path):
+    book_id, ids = _seed(conn, tmp_path, 4)
+    _fill(conn, book_id, videos=2, frames=6)
+    vault_thumbs.assign(conn, book_id, _targets(conn, book_id))
+    patch = repository.get_patch(conn, ids[1])
+    items = vault_thumbs.candidate_images(conn, book_id, patch)
+    assert items and items[0]["is_current"] is True
+    assert all(not i["assigned_here"] or i["is_current"] for i in items)
+    # Không đưa ảnh đang gắn tập khác vào ứng viên của tập này.
+    other_ids = {r[0] for r in conn.execute(
+        "SELECT id FROM thumb_pool_image WHERE patch_id IN (?,?)", (ids[2], ids[3]))}
+    assert not ({i["id"] for i in items} & other_ids)
+    # Tập 1 không có ảnh Vault: ứng viên vẫn lấy được từ kho tự do.
+    first = repository.get_patch(conn, ids[0])
+    first_items = vault_thumbs.candidate_images(conn, book_id, first)
+    assert first_items and all(not i["is_current"] for i in first_items)
+
+
+def test_candidate_images_route_leaves_no_open_write_transaction(client, tmp_path):
+    conn = client.app.state.conn
+    book_id, ids = _seed(conn, tmp_path, 3)
+    _fill(conn, book_id, videos=2, frames=2)
+    vault_thumbs.assign(conn, book_id, _targets(conn, book_id))
+    response = client.get(f"/books/{book_id}/patches/{ids[1]}/vault-candidates?limit=48")
+    assert response.status_code == 200, response.text
+    # Endpoint GET phải nhả write lock để dispatcher/worker khác không bị
+    # "database is locked" trên connection dùng chung.
+    assert conn.in_transaction is False

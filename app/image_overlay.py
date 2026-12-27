@@ -9,9 +9,15 @@ alignment, font, text color, background box, and shadow.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
+import os
 import re
+import shutil
+import time
+import uuid
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +25,33 @@ from app.config import settings
 from app.models import Book, Patch
 
 logger = logging.getLogger(__name__)
+
+# Mọi kích thước overlay (font, margin, padding, stroke, logo...) được lưu theo
+# khung tham chiếu cạnh ngắn 1080px (1920x1080 hoặc 1080p dọc), giống lớp chữ
+# video trong render_video_text_overlays. Khi vẽ lên ảnh/video có độ phân giải
+# khác, nhân theo tỷ lệ cạnh ngắn để text/logo giữ nguyên tỷ lệ hiển thị.
+REFERENCE_SHORT_SIDE = 1080
+
+
+def overlay_scale(size: tuple[int, int]) -> float:
+    """Tỷ lệ co giãn overlay theo cạnh ngắn của ảnh/khung hình."""
+    try:
+        width, height = int(size[0]), int(size[1])
+    except (TypeError, ValueError, IndexError):
+        return 1.0
+    short = min(width, height)
+    return short / REFERENCE_SHORT_SIDE if short > 0 else 1.0
+
+
+def _scaled_int(value, scale: float, *, minimum: int | None = 0) -> int:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        number = 0.0
+    result = int(round(number * scale))
+    if minimum is not None:
+        result = max(minimum, result)
+    return result
 
 
 def resolve_media_path(virtual_path: str) -> str:
@@ -91,6 +124,9 @@ DEFAULT_OVERLAY_CONFIG: dict[str, Any] = {
         "color": "#000000",
         "offset": 0,
     },
+    "glow": {"blur": 0, "color": "#FF8A3D"},
+    "vertical": False,
+    "max_height": 72,
     "box": {
         "enabled": True,
         "color": "#FACC15",
@@ -98,14 +134,20 @@ DEFAULT_OVERLAY_CONFIG: dict[str, Any] = {
         "padding_x": 38,
         "padding_y": 20,
         "radius": 10,         # rounded corners in px
+        "border_width": 0,
+        "border_color": "#000000",
+        "inner_width": 0,
+        "inner_color": "#000000",
+        "inner_gap": 0,
+        "gradient_stops": [],
     },
 
     "margin": 40,             # distance from image edge
     "offset_x": 0,            # px nudge applied after anchoring (drag-to-position)
     "offset_y": 0,
     "overlays": [],
-    # Ảnh bìa podcast YouTube: cùng thumbnail, chỉ cắt vuông 1:1 (xem
-    # DEFAULT_PODCAST_COVER). Sống ở cấp cao nhất chứ không thuộc layer nào.
+    # Ảnh bìa podcast YouTube, vuông 1:1 (xem parse_podcast_cover). Sống ở cấp
+    # cao nhất chứ không thuộc layer nào.
     "podcast_cover": {
         "enabled": False,
         "focus_x": 50,        # tâm khung cắt theo chiều ngang, 0-100 (%)
@@ -120,6 +162,17 @@ DEFAULT_OVERLAY_CONFIG: dict[str, Any] = {
 _BOOK_LEVEL_KEYS = ("overlays", "podcast_cover", "ai_background_style")
 
 DEFAULT_PODCAST_COVER: dict[str, Any] = DEFAULT_OVERLAY_CONFIG["podcast_cover"]
+
+# Chỗ trống dùng được trong chữ của layer (xem expand_overlay_text).
+OVERLAY_PLACEHOLDERS = [
+    {"key": "book_title", "label": "Book Title"},
+    {"key": "patch_name", "label": "Patch Name"},
+    {"key": "patch_index", "label": "Patch Index"},
+    {"key": "episode", "label": "Episode"},
+    {"key": "chapter", "label": "Chapter Range"},
+    {"key": "chapter_start", "label": "Start Chapter"},
+    {"key": "chapter_end", "label": "End Chapter"},
+]
 
 # YouTube nhận ảnh bìa playlist tối đa 2MB; cạnh nhỏ nhất còn đọc được là 400px.
 PODCAST_COVER_MIN_SIZE = 400
@@ -166,7 +219,11 @@ def parse_overlay_config(raw: str | None) -> dict[str, Any]:
 
 
 def parse_podcast_cover(cfg: dict[str, Any] | None) -> dict[str, Any]:
-    """Clamp the podcast-cover section of an overlay config."""
+    """Clamp the podcast-cover section of an overlay config.
+
+    Có khoá ``overlays`` nghĩa là ảnh bìa có lớp chữ riêng (list rỗng = không chữ);
+    không có thì bìa cắt thẳng từ thumbnail 16:9 như trước.
+    """
 
     raw = (cfg or {}).get("podcast_cover")
     raw = raw if isinstance(raw, dict) else {}
@@ -178,12 +235,22 @@ def parse_podcast_cover(cfg: dict[str, Any] | None) -> dict[str, Any]:
             value = int(DEFAULT_PODCAST_COVER[key])
         return max(lo, min(hi, value))
 
-    return {
+    cover = {
         "enabled": bool(raw.get("enabled", DEFAULT_PODCAST_COVER["enabled"])),
         "focus_x": _clamped("focus_x", 0, 100),
         "focus_y": _clamped("focus_y", 0, 100),
         "size": _clamped("size", PODCAST_COVER_MIN_SIZE, PODCAST_COVER_MAX_SIZE),
     }
+    if isinstance(raw.get("overlays"), list):
+        cover["overlays"] = [layer for layer in raw["overlays"] if isinstance(layer, dict)]
+    return cover
+
+
+@lru_cache(maxsize=512)
+def _font_file_usable(path: str, mtime_ns: int) -> bool:
+    """Font mở được và đủ dấu tiếng Việt. Kiểm tra từng ký tự khá chậm (~25ms/font)
+    nên nhớ kết quả theo file; đổi file thì mtime đổi và được kiểm tra lại."""
+    return _try_load_font(path, 32) is not None
 
 
 def list_overlay_fonts() -> list[dict[str, str]]:
@@ -206,7 +273,7 @@ def list_overlay_fonts() -> list[dict[str, str]]:
             key = str(path.resolve()).lower()
         except OSError:
             key = str(path).lower()
-        if key in seen or not path.is_file() or not _try_load_font(str(path), 32):
+        if key in seen or not path.is_file() or not _font_file_usable(str(path), path.stat().st_mtime_ns):
             continue
         seen.add(key)
         name = _FONT_DISPLAY_NAMES.get(path.name.lower()) or labels.get(path.name.lower(), path.stem)
@@ -251,6 +318,34 @@ def _resolve_background(
     if default.exists():
         return default
     return None
+
+
+def clean_backdrop(book: Book, patch: Patch | None = None) -> str | None:
+    """Ảnh nền gốc (chưa vẽ chữ, logo, khung) làm nền tĩnh cho chế độ card.
+
+    Cùng thứ tự ưu tiên với ``_resolve_background``, nhưng bỏ qua file video vì
+    nền card phải là ảnh tĩnh. None khi không có ảnh nào dùng được."""
+    from app.video_gen import is_video_background
+
+    for path in (getattr(patch, "image_path", None), book.background_image_path,
+                 settings.default_background_image):
+        if path and not is_video_background(path) and Path(path).is_file():
+            return str(path)
+    return None
+
+
+def card_backdrop(book: Book, patch: Patch, video_config: dict | None) -> str | None:
+    """Nền card khi render trực tiếp từ cấu hình: ảnh gốc sạch.
+
+    Chỉ khi người dùng bật dòng credit giọng đọc thì dòng đó mới được vẽ thêm, ra
+    file riêng để không ghi đè thumbnail của tập."""
+    source = clean_backdrop(book, patch)
+    credit = narrator_credit_overlays(book, video_config, patch) if source else []
+    if not credit:
+        return source
+    out = Path(settings.data_root) / "books" / str(book.id) / ".branding" / f"backdrop_{patch.id}.png"
+    render_patch_overlay(book, patch, {"overlays": credit}, str(out), source)
+    return str(out)
 
 
 _VIETNAMESE_TEST = "âêôưỢĐáàảãạéèẻẽẹíìỉĩịóòỏõọúùủũụýỳỷỹỵ"
@@ -375,10 +470,10 @@ def _measure_lines(draw, lines: list[str], font, line_spacing: int = 8) -> tuple
 
 
 def _draw_with_shadow(draw, xy: tuple[float, float], text: str, font, fill, shadow_cfg: dict,
-                      stroke_width: int = 0, stroke_fill=None):
+                      stroke_width: int = 0, stroke_fill=None, scale: float = 1.0):
     if shadow_cfg.get("enabled", True):
         color = _hex_to_rgb(shadow_cfg.get("color", "#000000"))
-        offset = int(shadow_cfg.get("offset", 3))
+        offset = _scaled_int(shadow_cfg.get("offset", 3), scale)
         for dx in range(-offset, offset + 1):
             for dy in range(-offset, offset + 1):
                 if dx != 0 or dy != 0:
@@ -387,21 +482,42 @@ def _draw_with_shadow(draw, xy: tuple[float, float], text: str, font, fill, shad
     draw.text(xy, text, font=font, fill=fill, stroke_width=stroke_width, stroke_fill=stroke_fill)
 
 
+def _vertical_text_limit(height: int, cfg: dict) -> int:
+    """Chiều dài tối đa (px) của một dòng chữ dọc: max_height % chiều cao ảnh."""
+    try:
+        pct = float(cfg.get("max_height") or 72)
+    except (TypeError, ValueError):
+        pct = 72.0
+    return max(1, int(height * pct / 100))
+
+
 def _draw_text_block(img, draw, lines: list[str], cfg: dict, text_color) -> tuple[int, int, int, int]:
     """Draw the text block and return its rect (x, y, w, h) in image pixels."""
+    from PIL import Image, ImageDraw, ImageFilter
+
     width, height = img.size
-    font_size = int(cfg.get("font_size", 52))
+    vertical = bool(cfg.get("vertical"))
+    scale = overlay_scale(img.size)
+    font_size = _scaled_int(cfg.get("font_size", 52), scale, minimum=1)
     font = _load_font(cfg.get("font_path") or settings.default_font_path or None, font_size)
 
-    margin = int(cfg.get("margin", 40))
-    line_spacing = int(cfg.get("line_spacing", 8))
+    margin = _scaled_int(cfg.get("margin", 40), scale)
+    line_spacing = _scaled_int(cfg.get("line_spacing", 8), scale)
     max_w, block_h = _measure_lines(draw, lines, font, line_spacing)
+    if vertical:
+        # build_overlay_lines đã xuống dòng theo max_height; chỉ còn một từ quá dài là
+        # có thể tràn, khi đó thu nhỏ chữ.
+        limit = _vertical_text_limit(height, cfg)
+        while max_w > limit and font_size > 12:
+            font_size = max(12, int(font_size * 0.9))
+            font = _load_font(cfg.get("font_path") or settings.default_font_path or None, font_size)
+            max_w, block_h = _measure_lines(draw, lines, font, line_spacing)
 
-    box_cfg = cfg.get("box", {})
-    pad_x = int(box_cfg.get("padding_x", 24)) if box_cfg.get("enabled") else 0
-    pad_y = int(box_cfg.get("padding_y", 12)) if box_cfg.get("enabled") else 0
-    box_w = max_w + pad_x * 2
-    box_h = block_h + pad_y * 2
+    box_cfg = cfg.get("box", {}) if isinstance(cfg.get("box"), dict) else {}
+    pad_x = _scaled_int(box_cfg.get("padding_x", 24), scale) if box_cfg.get("enabled") else 0
+    pad_y = _scaled_int(box_cfg.get("padding_y", 12), scale) if box_cfg.get("enabled") else 0
+    box_w = (block_h if vertical else max_w) + pad_x * 2
+    box_h = (max_w if vertical else block_h) + pad_y * 2
 
     position = cfg.get("position", "top")
     alignment = cfg.get("alignment", "center")
@@ -420,57 +536,165 @@ def _draw_text_block(img, draw, lines: list[str], cfg: dict, text_color) -> tupl
     else:  # center
         x0 = (width - box_w) // 2
 
-    x0 += int(cfg.get("offset_x", 0) or 0)
-    y0 += int(cfg.get("offset_y", 0) or 0)
+    x0 += _scaled_int(cfg.get("offset_x", 0) or 0, scale, minimum=None)
+    y0 += _scaled_int(cfg.get("offset_y", 0) or 0, scale, minimum=None)
     # Keep the block inside the image so a stale drag offset can't push it off-frame.
     x0 = max(0, min(width - box_w, x0))
     y0 = max(0, min(height - box_h, y0))
 
     if box_cfg.get("enabled"):
-        from PIL import Image, ImageDraw
         box_color = _hex_to_rgb(box_cfg.get("color", "#000000"))
         opacity = max(0, min(100, int(box_cfg.get("opacity", 60)))) / 100.0
-        radius = int(box_cfg.get("radius", 0))
+        alpha = int(255 * opacity)
+        radius = _scaled_int(box_cfg.get("radius", 0), scale)
+        border = box_cfg.get("border") if isinstance(box_cfg.get("border"), dict) else {}
+        inner = box_cfg.get("inner") if isinstance(box_cfg.get("inner"), dict) else {}
+        border_w = _scaled_int(border.get("width", box_cfg.get("border_width", 0)) or 0, scale)
+        inner_w = _scaled_int(inner.get("width", box_cfg.get("inner_width", 0)) or 0, scale)
+        inner_gap = _scaled_int(inner.get("gap", box_cfg.get("inner_gap", 0)) or 0, scale)
+        gradient = box_cfg.get("gradient") if isinstance(box_cfg.get("gradient"), dict) else {}
+        stops = [s for s in (gradient.get("stops") or box_cfg.get("gradient_stops") or []) if isinstance(s, str) and s]
         layer = Image.new("RGBA", img.size, (0, 0, 0, 0))
         ldraw = ImageDraw.Draw(layer)
-        if radius > 0:
-            ldraw.rounded_rectangle(
-                (x0, y0, x0 + box_w, y0 + box_h),
-                radius=radius,
-                fill=(*box_color, int(255 * opacity)),
-            )
+        def _rect(rect, fill=None, outline=None, wdt=1):
+            if radius > 0:
+                ldraw.rounded_rectangle(rect, radius=radius, fill=fill, outline=outline, width=wdt)
+            else:
+                ldraw.rectangle(rect, fill=fill, outline=outline, width=wdt)
+        rect = (x0, y0, x0 + box_w, y0 + box_h)
+        if len(stops) >= 2:
+            grad = Image.new("RGBA", (max(1, box_w), max(1, box_h)), (0, 0, 0, 0))
+            gdraw = ImageDraw.Draw(grad)
+            cols = [_hex_to_rgb(s) for s in stops]
+            for cx in range(max(1, box_w)):
+                t = cx / max(1, box_w - 1) if box_w > 1 else 0.0
+                seg = min(len(cols) - 2, int(t * (len(cols) - 1)))
+                lt = t * (len(cols) - 1) - seg
+                c = tuple(int(cols[seg][k] + (cols[seg + 1][k] - cols[seg][k]) * lt) for k in range(3))
+                gdraw.line([(cx, 0), (cx, box_h)], fill=(*c, alpha))
+            mask = Image.new("L", grad.size, 0)
+            mdraw = ImageDraw.Draw(mask)
+            if radius > 0:
+                mdraw.rounded_rectangle((0, 0, box_w, box_h), radius=radius, fill=255)
+            else:
+                mdraw.rectangle((0, 0, box_w, box_h), fill=255)
+            layer.paste(grad, (x0, y0), mask)
         else:
-            ldraw.rectangle(
-                (x0, y0, x0 + box_w, y0 + box_h),
-                fill=(*box_color, int(255 * opacity)),
-            )
+            _rect(rect, fill=(*box_color, alpha))
+        if border_w > 0:
+            _rect(rect, outline=(*_hex_to_rgb(border.get("color") or box_cfg.get("border_color") or "#000000"), alpha), wdt=border_w)
+        if inner_w > 0 and box_w > 2 * (border_w + inner_gap + inner_w) and box_h > 2 * (border_w + inner_gap + inner_w):
+            inset = border_w + inner_gap + inner_w // 2
+            _rect((x0 + inset, y0 + inset, x0 + box_w - inset, y0 + box_h - inset),
+                  outline=(*_hex_to_rgb(inner.get("color") or box_cfg.get("inner_color") or "#000000"), alpha), wdt=inner_w)
         img.paste(layer, (0, 0), layer)
         draw = ImageDraw.Draw(img)
 
     try:
         line_height = draw.textbbox((0, 0), "Ag", font=font)[3] + line_spacing
     except AttributeError:
-        line_height = font_size + 8
+        line_height = font_size + line_spacing
 
-    y = y0 + pad_y
-    for line in lines:
-        try:
-            lw = draw.textlength(line, font=font)
-        except AttributeError:
-            lw = draw.textbbox((0, 0), line, font=font)[2]
-        if alignment == "left":
-            lx = x0 + pad_x
-        elif alignment == "right":
-            lx = x0 + box_w - pad_x - lw
-        else:
-            lx = x0 + (box_w - lw) / 2
-        stroke_width = int(cfg.get("stroke_width", 0))
+    def _draw_line(lx, ly, text):
+        stroke_width = _scaled_int(cfg.get("stroke_width", 0), scale)
         stroke_color = _hex_to_rgb(cfg.get("stroke_color", "#000000"))
-        _draw_with_shadow(draw, (lx, y), line, font, text_color, cfg.get("shadow", {}),
-                          stroke_width, stroke_color)
-        y += line_height
+        glow = cfg.get("glow") if isinstance(cfg.get("glow"), dict) else {}
+        blur = _scaled_int(glow.get("blur", 0) or 0, scale)
+        if blur > 0:
+            gl = Image.new("RGBA", img.size, (0, 0, 0, 0))
+            gd = ImageDraw.Draw(gl)
+            gc = _hex_to_rgb(glow.get("color") or "#FF8A3D")
+            gd.text((lx, ly), text, font=font, fill=(*gc, 200), stroke_width=stroke_width, stroke_fill=(*gc, 200))
+            gc2 = glow.get("color2")
+            if gc2:
+                gd2 = ImageDraw.Draw(gl)
+                gd2.text((lx, ly + max(1, blur // 10)), text, font=font,
+                         fill=(*_hex_to_rgb(gc2), 140), stroke_width=stroke_width,
+                         stroke_fill=(*_hex_to_rgb(gc2), 140))
+            gl = gl.filter(ImageFilter.GaussianBlur(radius=blur))
+            img.paste(gl, (0, 0), gl)
+            _draw_with_shadow(draw, (lx, ly), text, font, text_color, cfg.get("shadow", {}),
+                              stroke_width, stroke_color, scale=scale)
+            return
+        _draw_with_shadow(draw, (lx, ly), text, font, text_color, cfg.get("shadow", {}),
+                          stroke_width, stroke_color, scale=scale)
+
+    if vertical:
+        # Vẽ ngang trên khung tạm rồi xoay 90° theo chiều kim đồng hồ: chữ đọc từ trên
+        # xuống. ``bleed`` chừa chỗ cho viền và bóng tràn ra ngoài khối chữ.
+        stroke_width = _scaled_int(cfg.get("stroke_width", 0), scale)
+        shadow_cfg = cfg.get("shadow") if isinstance(cfg.get("shadow"), dict) else {}
+        bleed = stroke_width + _scaled_int(shadow_cfg.get("offset", 0) or 0, scale) + 1
+        tmp = Image.new("RGBA", (max_w + 2 * bleed, block_h + 2 * bleed), (0, 0, 0, 0))
+        tdraw = ImageDraw.Draw(tmp)
+        vy = bleed
+        for line in lines:
+            _draw_with_shadow(tdraw, (bleed, vy), line, font, text_color, shadow_cfg,
+                              stroke_width, _hex_to_rgb(cfg.get("stroke_color", "#000000")), scale=scale)
+            vy += line_height
+        rotated = tmp.rotate(-90, expand=True)
+        img.paste(rotated, (x0 + pad_x - bleed, y0 + pad_y - bleed), rotated)
+    else:
+        y = y0 + pad_y
+        for line in lines:
+            try:
+                lw = draw.textlength(line, font=font)
+            except AttributeError:
+                lw = draw.textbbox((0, 0), line, font=font)[2]
+            if alignment == "left":
+                lx = x0 + pad_x
+            elif alignment == "right":
+                lx = x0 + box_w - pad_x - lw
+            else:
+                lx = x0 + (box_w - lw) / 2
+            _draw_line(lx, y, line)
+            y += line_height
 
     return int(x0), int(y0), int(box_w), int(box_h)
+
+
+
+def _layers_from_json(raw_json) -> list[dict]:
+    """Danh sách layer (JSON từ giao diện) đã kiểm tra và giới hạn giá trị."""
+    try:
+        raw_overlays = json.loads(raw_json)
+    except (TypeError, ValueError):
+        raw_overlays = []
+    allowed_fonts = {item["path"] for item in list_overlay_fonts()}
+    return [clean_overlay_layer(raw, allowed_fonts)
+            for raw in (raw_overlays[:12] if isinstance(raw_overlays, list) else [])
+            if isinstance(raw, dict)]
+
+
+def clean_overlay_layer(raw: dict, allowed_fonts) -> dict:
+    """Một layer đã điền mặc định và giới hạn giá trị; font ngoài ``allowed_fonts`` bị bỏ."""
+    shadow = raw.get("shadow") if isinstance(raw.get("shadow"), dict) else {}
+    box = raw.get("box") if isinstance(raw.get("box"), dict) else {}
+    layer_values = {
+        **raw,
+        "shadow_enabled": shadow.get("enabled", True),
+        "shadow_color": shadow.get("color", "#000000"),
+        "shadow_offset": shadow.get("offset", 3),
+        "box_enabled": box.get("enabled", False),
+        "box_color": box.get("color", "#000000"),
+        "box_opacity": box.get("opacity", 60),
+        "box_padding_x": box.get("padding_x", 24),
+        "box_padding_y": box.get("padding_y", 12),
+        "box_radius": box.get("radius", 12),
+        "box_border_width": (box.get("border") or {}).get("width", 0) if isinstance(box.get("border"), dict) else box.get("border_width", 0),
+        "box_border_color": (box.get("border") or {}).get("color", "#000000") if isinstance(box.get("border"), dict) else box.get("border_color", "#000000"),
+        "box_inner_width": (box.get("inner") or {}).get("width", 0) if isinstance(box.get("inner"), dict) else box.get("inner_width", 0),
+        "box_inner_color": (box.get("inner") or {}).get("color", "#000000") if isinstance(box.get("inner"), dict) else box.get("inner_color", "#000000"),
+        "box_inner_gap": (box.get("inner") or {}).get("gap", 0) if isinstance(box.get("inner"), dict) else box.get("inner_gap", 0),
+        "glow_blur": (raw.get("glow") or {}).get("blur", 0) if isinstance(raw.get("glow"), dict) else raw.get("glow_blur", 0),
+    }
+    item = overlay_cfg_from_values(layer_values)
+    item["text"] = str(raw.get("text") or "")[:500]
+    font_path = str(raw.get("font_path") or "")
+    item["font_path"] = font_path if font_path in allowed_fonts else ""
+    for key in _BOOK_LEVEL_KEYS:
+        item.pop(key, None)
+    return item
 
 
 def overlay_cfg_from_values(values) -> dict:
@@ -511,6 +735,21 @@ def overlay_cfg_from_values(values) -> dict:
         "color": values.get("shadow_color") or "#000000",
         "offset": _int("shadow_offset", 3, 0, 20),
     }
+    _glow_raw = values.get("glow") if isinstance(values.get("glow"), dict) else {}
+    cfg["glow"] = {
+        "blur": _int("glow_blur", int(_glow_raw.get("blur", 0) or 0), 0, 80),
+        "color": _glow_raw.get("color") or values.get("glow_color") or "#FF8A3D",
+        "color2": _glow_raw.get("color2") or values.get("glow_color2") or None,
+    }
+    cfg["vertical"] = values.get("vertical") in ("on", "1", "true", True)
+    cfg["max_height"] = _int("max_height", 72, 20, 100)
+    _box_raw = values.get("box") if isinstance(values.get("box"), dict) else {}
+    _border_raw = _box_raw.get("border") if isinstance(_box_raw.get("border"), dict) else {}
+    _inner_raw = _box_raw.get("inner") if isinstance(_box_raw.get("inner"), dict) else {}
+    _grad_raw = _box_raw.get("gradient") if isinstance(_box_raw.get("gradient"), dict) else {}
+    # ``gradient_stops`` là dạng phẳng của cấu hình đã lưu, được gửi lại khi lưu lần nữa.
+    _stops = [s for s in (_grad_raw.get("stops") or _box_raw.get("gradient_stops") or [])
+              if isinstance(s, str) and s][:5]
     cfg["box"] = {
         "enabled": values.get("box_enabled") in ("on", "1", "true", True),
         "color": values.get("box_color") or "#000000",
@@ -518,45 +757,23 @@ def overlay_cfg_from_values(values) -> dict:
         "padding_x": _int("box_padding_x", 24, 0, 200),
         "padding_y": _int("box_padding_y", 12, 0, 200),
         "radius": _int("box_radius", 12, 0, 200),
+        "border_width": _int("box_border_width", int(_border_raw.get("width", 0) or 0), 0, 40),
+        "border_color": _border_raw.get("color") or values.get("box_border_color") or "#000000",
+        "inner_width": _int("box_inner_width", int(_inner_raw.get("width", 0) or 0), 0, 40),
+        "inner_color": _inner_raw.get("color") or values.get("box_inner_color") or "#000000",
+        "inner_gap": _int("box_inner_gap", int(_inner_raw.get("gap", 0) or 0), 0, 200),
+        "gradient_stops": _stops,
     }
-    overlays_json = values.get("overlays_json")
-    if overlays_json:
-        try:
-            raw_overlays = json.loads(overlays_json)
-        except (TypeError, ValueError):
-            raw_overlays = []
-        allowed_fonts = {item["path"] for item in list_overlay_fonts()}
-        overlays = []
-        for raw in raw_overlays[:12] if isinstance(raw_overlays, list) else []:
-            if not isinstance(raw, dict):
-                continue
-            shadow = raw.get("shadow") if isinstance(raw.get("shadow"), dict) else {}
-            box = raw.get("box") if isinstance(raw.get("box"), dict) else {}
-            layer_values = {
-                **raw,
-                "shadow_enabled": shadow.get("enabled", True),
-                "shadow_color": shadow.get("color", "#000000"),
-                "shadow_offset": shadow.get("offset", 3),
-                "box_enabled": box.get("enabled", False),
-                "box_color": box.get("color", "#000000"),
-                "box_opacity": box.get("opacity", 60),
-                "box_padding_x": box.get("padding_x", 24),
-                "box_padding_y": box.get("padding_y", 12),
-                "box_radius": box.get("radius", 12),
-            }
-            item = overlay_cfg_from_values(layer_values)
-            item["text"] = str(raw.get("text") or "")[:500]
-            font_path = str(raw.get("font_path") or "")
-            item["font_path"] = font_path if font_path in allowed_fonts else ""
-            for key in _BOOK_LEVEL_KEYS:
-                item.pop(key, None)
-            overlays.append(item)
-        cfg["overlays"] = overlays
+    if values.get("overlays_json"):
+        cfg["overlays"] = _layers_from_json(values.get("overlays_json"))
+    # "null" = bìa podcast cắt từ thumbnail; một list = lớp phủ riêng của bìa.
+    podcast_layers = values.get("podcast_overlays_json")
     cfg["podcast_cover"] = parse_podcast_cover({"podcast_cover": {
         "enabled": values.get("podcast_cover_enabled") in ("on", "1", "true", True),
         "focus_x": values.get("podcast_focus_x", DEFAULT_PODCAST_COVER["focus_x"]),
         "focus_y": values.get("podcast_focus_y", DEFAULT_PODCAST_COVER["focus_y"]),
         "size": values.get("podcast_cover_size", DEFAULT_PODCAST_COVER["size"]),
+        "overlays": _layers_from_json(podcast_layers) if podcast_layers and podcast_layers != "null" else None,
     }})
     return cfg
 
@@ -570,7 +787,7 @@ def expand_overlay_text(template: str, book: Book, patch: Patch) -> str:
         "patch_name": patch_name,
         "patch_index": patch.patch_index,
         "episode": f"{patch.patch_index + 1:03d}",
-        "chapter": f"{ch_start}-{ch_end}",
+        "chapter": str(ch_start) if ch_start == ch_end else f"{ch_start}-{ch_end}",
         "chapter_start": ch_start,
         "chapter_end": ch_end,
     }
@@ -683,7 +900,8 @@ def build_overlay_lines(image: "Image.Image", text: str, cfg: dict) -> list[str]
     """Wrap overlay text against the image width, same as render_patch_overlay."""
     from PIL import ImageDraw
     draw = ImageDraw.Draw(image)
-    font_size = int(cfg.get("font_size", 52))
+    scale = overlay_scale(image.size)
+    font_size = _scaled_int(cfg.get("font_size", 52), scale, minimum=1)
     font = _load_font(cfg.get("font_path") or settings.default_font_path or None, font_size)
     transform = cfg.get("text_transform", "none")
     if transform == "uppercase":
@@ -692,7 +910,10 @@ def build_overlay_lines(image: "Image.Image", text: str, cfg: dict) -> list[str]
         text = text.lower()
     elif transform == "titlecase":
         text = text.title()
-    max_width = image.size[0] * int(cfg.get("max_width", 90)) // 100
+    if cfg.get("vertical"):
+        max_width = _vertical_text_limit(image.size[1], cfg)
+    else:
+        max_width = image.size[0] * int(cfg.get("max_width", 90)) // 100
     return [line for paragraph in text.splitlines() or [""] for line in _wrap_lines(draw, paragraph, font, max_width)]
 
 
@@ -756,6 +977,7 @@ def apply_branding(image: "Image.Image", branding: dict, *, target: str = "thumb
         return image
 
     img = image.convert("RGBA")
+    scale = overlay_scale(img.size)
     watermark = branding.get("watermark") or {}
     logo = branding.get("logo") or {}
 
@@ -767,12 +989,12 @@ def apply_branding(image: "Image.Image", branding: dict, *, target: str = "thumb
     # --- text watermark ---
     if watermark.get("enabled") and watermark.get("text"):
         wm_text = str(watermark["text"])[:200]
-        font_size = int(watermark.get("font_size", 28))
+        font_size = _scaled_int(watermark.get("font_size", 28), scale, minimum=1)
         font_path_cfg = watermark.get("font_path") or None
         font = _load_font(font_path_cfg, font_size)
         opacity = max(0, min(100, int(watermark.get("opacity", 80)))) / 100.0
         color = _hex_to_rgb(watermark.get("text_color", "#FFFFFF"))
-        margin = int(watermark.get("margin", 16))
+        margin = _scaled_int(watermark.get("margin", 16), scale)
         position = watermark.get("position", "bottom-right")
 
         layer = Image.new("RGBA", img.size, (0, 0, 0, 0))
@@ -788,8 +1010,9 @@ def apply_branding(image: "Image.Image", branding: dict, *, target: str = "thumb
 
         if watermark.get("shadow_enabled"):
             shadow_color = _hex_to_rgb(watermark.get("shadow_color", "#000000"))
-            for dx in range(-2, 3):
-                for dy in range(-2, 3):
+            shadow_px = _scaled_int(2, scale, minimum=1)
+            for dx in range(-shadow_px, shadow_px + 1):
+                for dy in range(-shadow_px, shadow_px + 1):
                     if dx or dy:
                         draw.text((x + dx, y + dy), wm_text, font=font,
                                   fill=(*shadow_color, int(255 * opacity * 0.5)))
@@ -806,12 +1029,12 @@ def apply_branding(image: "Image.Image", branding: dict, *, target: str = "thumb
             except Exception:
                 logger.warning("image_overlay: cannot load logo %s", logo.get("path"))
             else:
-                max_size = int(logo.get("size", 80))
-                # Resize logo keeping aspect ratio
+                max_size = _scaled_int(logo.get("size", 80), scale, minimum=1)
+                # Luôn resize (cả phóng to) để logo giữ cùng tỷ lệ trên mọi độ phân giải.
                 ratio = min(max_size / logo_img.width, max_size / logo_img.height)
-                if ratio < 1.0:
-                    new_w = max(1, int(logo_img.width * ratio))
-                    new_h = max(1, int(logo_img.height * ratio))
+                new_w = max(1, int(round(logo_img.width * ratio)))
+                new_h = max(1, int(round(logo_img.height * ratio)))
+                if (new_w, new_h) != logo_img.size:
                     logo_img = logo_img.resize((new_w, new_h), Image.LANCZOS)
 
                 opacity = max(0, min(100, int(logo.get("opacity", 80)))) / 100.0
@@ -821,7 +1044,7 @@ def apply_branding(image: "Image.Image", branding: dict, *, target: str = "thumb
                     alpha = alpha.point(lambda p: int(p * opacity))
                     logo_img.putalpha(alpha)
 
-                margin = int(logo.get("margin", 16))
+                margin = _scaled_int(logo.get("margin", 16), scale)
                 position = logo.get("position", "bottom-right")
                 x, y = _position_to_xy(position, img.size[0], img.size[1],
                                         logo_img.width, logo_img.height, margin)
@@ -834,15 +1057,21 @@ def apply_branding(image: "Image.Image", branding: dict, *, target: str = "thumb
     return img
 
 
+def _draw_text_layers(img: "Image.Image", layers: list[dict], book: Book, patch: Patch) -> "Image.Image":
+    for overlay in layers:
+        text = expand_overlay_text(overlay.get("text", ""), book, patch)
+        img, _ = render_overlay_with_rect(img, build_overlay_lines(img, text, overlay), overlay)
+    return img
+
+
 def compose_patch_overlay(
     book: Book, patch: Patch, cfg: dict, background_path: str | None = None,
     branding: dict | None = None,
 ) -> "Image.Image":
     """Background + every text layer + branding, rendered in memory.
 
-    Shared by the PNG thumbnail and the square podcast cover so both always
-    show the exact same artwork.  ``branding`` is the resolved branding config;
-    when provided and enabled, watermark/logo are applied after text layers.
+    ``branding`` is the resolved branding config; when provided and enabled,
+    watermark/logo are applied after text layers.
     """
     bg = _resolve_background(book, background_path, patch)
     if bg is None:
@@ -850,13 +1079,82 @@ def compose_patch_overlay(
 
     from PIL import Image
     img = Image.open(str(bg)).convert("RGB")
-    for overlay in cfg.get("overlays") or [cfg]:
-        text = expand_overlay_text(overlay.get("text", ""), book, patch)
-        lines = build_overlay_lines(img, text, overlay)
-        img, _ = render_overlay_with_rect(img, lines, overlay)
+    img = _draw_text_layers(img, cfg.get("overlays") or [cfg], book, patch)
     if branding:
         img = apply_branding(img, branding, target="thumbnail")
     return img
+
+
+# Tăng khi đổi cách vẽ để mọi thumbnail đã lưu được vẽ lại ở lần xem kế tiếp.
+_OVERLAY_RENDER_VERSION = 1
+_SIGNATURE_KEY = "overlay_signature"
+
+
+def _digest(value) -> str:
+    return hashlib.sha1(json.dumps(value, ensure_ascii=False, sort_keys=True, default=str)
+                        .encode("utf-8")).hexdigest()[:16]
+
+
+def _file_stamp(path: str | Path | None) -> list | None:
+    if not path:
+        return None
+    try:
+        stat = Path(path).stat()
+    except OSError:
+        return [str(path), None]
+    return [str(path), stat.st_mtime_ns, stat.st_size]
+
+
+def overlay_signature(book: Book, patch: Patch, cfg: dict, background_path: str | None = None,
+                      branding: dict | None = None) -> str:
+    """Dấu của mọi thứ quyết định hình thumbnail: ảnh nền, chữ đã điền, kiểu chữ, branding."""
+    branding = branding or {}
+    layers = [{**layer, "text": expand_overlay_text(layer.get("text", ""), book, patch)}
+              for layer in cfg.get("overlays") or [cfg]]
+    assets = [_file_stamp(resolve_media_path(part["path"]))
+              for part in (branding.get("logo") or {}, branding.get("frame") or {}) if part.get("path")]
+    return _digest([_OVERLAY_RENDER_VERSION, _file_stamp(_resolve_background(book, background_path, patch)),
+                    layers, branding, assets])
+
+
+def thumbnail_version(book: Book, patch: Patch, branding: dict | None = None) -> str:
+    """Dấu gọn đưa vào URL thumbnail trên giao diện. Chỉ dùng dữ liệu trong DB (không
+    đọc đĩa) nên tính được cho cả danh sách dài."""
+    return _digest([_OVERLAY_RENDER_VERSION, book.title, book.background_image_path, book.overlay_config,
+                    patch.name, patch.patch_index, patch.chapter_start, patch.chapter_end,
+                    patch.chapter_no_start, patch.chapter_no_end, patch.image_path,
+                    patch.thumbnail_image_path, bool(patch.audio_path), branding or {}])
+
+
+def _stored_signature(path: Path) -> str | None:
+    from PIL import Image
+
+    try:
+        with Image.open(path) as img:
+            return img.info.get(_SIGNATURE_KEY)
+    except (OSError, ValueError, SyntaxError):
+        return None
+
+
+def _save_png(img: "Image.Image", out: Path, signature: str) -> None:
+    """Ghi PNG qua file tạm để không ai đọc phải ảnh đang ghi dở."""
+    from PIL.PngImagePlugin import PngInfo
+
+    info = PngInfo()
+    info.add_text(_SIGNATURE_KEY, signature)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out.with_name(f".{out.stem}.{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        img.save(str(tmp), "PNG", pnginfo=info)
+        for _ in range(5):
+            try:
+                os.replace(tmp, out)
+                return
+            except PermissionError:
+                time.sleep(0.05)  # Windows không cho thay file đang được gửi đi
+        shutil.copyfile(tmp, out)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def render_patch_overlay(
@@ -865,13 +1163,12 @@ def render_patch_overlay(
 ) -> None:
     """Render background + overlay text onto a PNG file."""
     cfg = cfg or parse_overlay_config(book.overlay_config)
+    # Lấy dấu trước khi vẽ: nền bị thay giữa chừng thì lần xem sau vẫn vẽ lại.
+    signature = overlay_signature(book, patch, cfg, background_path, branding)
     img = compose_patch_overlay(book, patch, cfg, background_path, branding=branding)
     if out_path is None:
         out_path = str(get_patch_overlay_path(book.id, patch.patch_index))
-
-    out = Path(out_path)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    img.save(str(out), "PNG")
+    _save_png(img, Path(out_path), signature)
 
 
 def pick_cover_patch(patches):
@@ -913,21 +1210,40 @@ def crop_square(image: "Image.Image", focus_x: int = 50, focus_y: int = 50, size
     return square
 
 
+def compose_podcast_cover(
+    book: Book, patch: Patch, cfg: dict, background_path: str | None = None,
+    branding: dict | None = None,
+) -> "Image.Image":
+    """Ảnh bìa podcast vuông, vẽ trong bộ nhớ.
+
+    Có lớp phủ riêng thì cắt nền của sách trước rồi mới vẽ chữ, nên chữ luôn nằm
+    trọn trong khung vuông. Không có thì cắt từ thumbnail 16:9 đã vẽ chữ. Branding
+    luôn vẽ sau khi cắt để watermark/logo nằm đúng trong khung.
+    """
+    podcast = parse_podcast_cover(cfg)
+    crop = (podcast["focus_x"], podcast["focus_y"], podcast["size"])
+    if "overlays" in podcast:
+        # Bìa đại diện cho cả sách nên không lấy ảnh nền riêng của tập.
+        bg = _resolve_background(book, background_path)
+        if bg is None:
+            raise ValueError(f"no background image available for book {book.id}")
+        from PIL import Image
+        cover = crop_square(Image.open(str(bg)).convert("RGB"), *crop)
+        cover = _draw_text_layers(cover, podcast["overlays"], book, patch)
+    else:
+        cover = crop_square(compose_patch_overlay(book, patch, cfg, background_path), *crop)
+    if branding:
+        cover = apply_branding(cover, branding, target="podcast")
+    return cover
+
+
 def render_podcast_cover(
     book: Book, patch: Patch, cfg: dict | None = None, out_path: str | None = None,
     background_path: str | None = None, branding: dict | None = None,
 ) -> str:
-    """Render the square (1:1) podcast cover PNG. Returns the written path.
-
-    Branding is applied *after* the square crop so the watermark/logo sit
-    correctly inside the 1:1 frame regardless of the source aspect ratio.
-    """
+    """Render the square (1:1) podcast cover PNG. Returns the written path."""
     cfg = cfg or parse_overlay_config(book.overlay_config)
-    podcast = parse_podcast_cover(cfg)
-    img = compose_patch_overlay(book, patch, cfg, background_path)
-    cover = crop_square(img, podcast["focus_x"], podcast["focus_y"], podcast["size"])
-    if branding:
-        cover = apply_branding(cover, branding, target="podcast")
+    cover = compose_podcast_cover(book, patch, cfg, background_path, branding)
     out = Path(out_path or get_podcast_cover_path(book.id))
     out.parent.mkdir(parents=True, exist_ok=True)
     cover.save(str(out), "PNG")
@@ -979,6 +1295,7 @@ def render_branding_overlay(resolution: tuple[int, int], branding: dict,
     logo_file = resolve_media_path(logo.get("path") or "") if logo.get("path") else ""
     logo_enabled = logo.get("enabled") and logo_file and Path(logo_file).is_file()
     width, height = resolution
+    scale = overlay_scale(resolution)
     frame_img = _load_frame(branding.get("frame"), (width, height))
     if not wm_enabled and not logo_enabled and frame_img is None:
         return None
@@ -988,12 +1305,12 @@ def render_branding_overlay(resolution: tuple[int, int], branding: dict,
 
     if wm_enabled:
         wm_text = str(watermark["text"])[:200]
-        font_size = int(watermark.get("font_size", 28))
+        font_size = _scaled_int(watermark.get("font_size", 28), scale, minimum=1)
         font_path_cfg = watermark.get("font_path") or None
         font = _load_font(font_path_cfg, font_size)
         opacity = max(0, min(100, int(watermark.get("opacity", 80)))) / 100.0
         color = _hex_to_rgb(watermark.get("text_color", "#FFFFFF"))
-        margin = int(watermark.get("margin", 16))
+        margin = _scaled_int(watermark.get("margin", 16), scale)
         position = watermark.get("position", "bottom-right")
 
         draw = ImageDraw.Draw(img)
@@ -1007,8 +1324,9 @@ def render_branding_overlay(resolution: tuple[int, int], branding: dict,
         fill = (*color, int(255 * opacity))
         if watermark.get("shadow_enabled"):
             shadow_color = _hex_to_rgb(watermark.get("shadow_color", "#000000"))
-            for dx in range(-2, 3):
-                for dy in range(-2, 3):
+            shadow_px = _scaled_int(2, scale, minimum=1)
+            for dx in range(-shadow_px, shadow_px + 1):
+                for dy in range(-shadow_px, shadow_px + 1):
                     if dx or dy:
                         draw.text((x + dx, y + dy), wm_text, font=font,
                                   fill=(*shadow_color, int(255 * opacity * 0.5)))
@@ -1020,18 +1338,18 @@ def render_branding_overlay(resolution: tuple[int, int], branding: dict,
         except Exception:
             logger.warning("image_overlay: cannot load logo %s", logo.get("path"))
         else:
-            max_size = int(logo.get("size", 80))
+            max_size = _scaled_int(logo.get("size", 80), scale, minimum=1)
             ratio = min(max_size / logo_img.width, max_size / logo_img.height)
-            if ratio < 1.0:
-                new_w = max(1, int(logo_img.width * ratio))
-                new_h = max(1, int(logo_img.height * ratio))
+            new_w = max(1, int(round(logo_img.width * ratio)))
+            new_h = max(1, int(round(logo_img.height * ratio)))
+            if (new_w, new_h) != logo_img.size:
                 logo_img = logo_img.resize((new_w, new_h), Image.LANCZOS)
             logo_opacity = max(0, min(100, int(logo.get("opacity", 80)))) / 100.0
             if logo_opacity < 1.0:
                 alpha = logo_img.split()[3]
                 alpha = alpha.point(lambda p: int(p * logo_opacity))
                 logo_img.putalpha(alpha)
-            l_margin = int(logo.get("margin", 16))
+            l_margin = _scaled_int(logo.get("margin", 16), scale)
             l_position = logo.get("position", "bottom-right")
             lx, ly = _position_to_xy(l_position, width, height,
                                      logo_img.width, logo_img.height, l_margin)
@@ -1047,15 +1365,21 @@ def _watermark_motion(watermark: dict) -> str:
     return motion if motion in ("scroll", "random") else "static"
 
 
-def render_watermark_sprite(watermark: dict) -> "Image.Image | None":
+def render_watermark_sprite(watermark: dict,
+                            resolution: tuple[int, int] | None = None) -> "Image.Image | None":
     """The watermark text alone on a tight transparent canvas (shadow included),
-    for FFmpeg to move across the frame. None when there is no text."""
+    for FFmpeg to move across the frame. None when there is no text.
+
+    Resolution co gian co chu/shadow theo canh ngan khung video de watermark
+    dong giu dung ty le nhu watermark tinh va lop chu video.
+    """
     if not (watermark.get("enabled") and watermark.get("text")):
         return None
     from PIL import Image, ImageDraw
 
+    scale = overlay_scale(resolution) if resolution is not None else 1.0
     wm_text = str(watermark["text"])[:200]
-    font_size = int(watermark.get("font_size", 28))
+    font_size = _scaled_int(watermark.get("font_size", 28), scale, minimum=1)
     font = _load_font(watermark.get("font_path") or None, font_size)
     opacity = max(0, min(100, int(watermark.get("opacity", 80)))) / 100.0
     color = _hex_to_rgb(watermark.get("text_color", "#FFFFFF"))
@@ -1064,14 +1388,15 @@ def render_watermark_sprite(watermark: dict) -> "Image.Image | None":
         left, top, right, bottom = probe.textbbox((0, 0), wm_text, font=font)
     except AttributeError:
         left, top, right, bottom = 0, 0, int(probe.textlength(wm_text, font=font)), font_size
-    pad = 2  # room for the shadow offsets
+    shadow_px = _scaled_int(2, scale, minimum=1)
+    pad = max(1, _scaled_int(2, scale, minimum=1))  # room for the shadow offsets
     img = Image.new("RGBA", (right - left + 2 * pad, bottom - top + 2 * pad), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
     x, y = pad - left, pad - top
     if watermark.get("shadow_enabled"):
         shadow_color = _hex_to_rgb(watermark.get("shadow_color", "#000000"))
-        for dx in range(-2, 3):
-            for dy in range(-2, 3):
+        for dx in range(-shadow_px, shadow_px + 1):
+            for dy in range(-shadow_px, shadow_px + 1):
                 if dx or dy:
                     draw.text((x + dx, y + dy), wm_text, font=font,
                               fill=(*shadow_color, int(255 * opacity * 0.5)))
@@ -1119,7 +1444,7 @@ def render_video_text_overlays(resolution: tuple[int, int], layers: list[dict] |
     from PIL import Image, ImageDraw
 
     width, height = resolution
-    unit = min(width, height) / 1080
+    unit = overlay_scale(resolution)
     canvas = Image.new("RGBA", (width, height), (0, 0, 0, 0))
     drew = False
     for layer in active:
@@ -1196,9 +1521,11 @@ def save_video_branding(resolution: tuple[int, int], branding: dict | None,
     if not branding or not (branding.get("targets") or {}).get("video", True):
         branding = None
 
+    resolution_scale = overlay_scale(resolution)
     watermark = (branding or {}).get("watermark") or {}
     motion = _watermark_motion(watermark)
-    sprite = render_watermark_sprite(watermark) if branding and motion != "static" else None
+    sprite = (render_watermark_sprite(watermark, resolution)
+              if branding and motion != "static" else None)
     static = render_branding_overlay(resolution, branding, target="video") if branding else None
     if text_layer is not None:
         from PIL import Image
@@ -1212,7 +1539,7 @@ def save_video_branding(resolution: tuple[int, int], branding: dict | None,
     (static or Image.new("RGBA", (width, height), (0, 0, 0, 0))).save(str(out), "PNG")
     if sprite is not None:
         sprite.save(str(sprite_path), "PNG")
-        margin = int(watermark.get("margin", 16))
+        margin = _scaled_int(watermark.get("margin", 16), resolution_scale)
         position = watermark.get("position", "bottom-right")
         # A scroll keeps the configured row; "center" scrolls across the middle.
         _, row = _position_to_xy(position, width, height, sprite.width, sprite.height, margin)
@@ -1246,16 +1573,21 @@ def ensure_podcast_cover(book: Book, patch: Patch, *, force: bool = False,
 
 
 def needs_rerender(book: Book, patch: Patch, out_path: Path,
-                   background_path: str | None = None) -> bool:
+                   background_path: str | None = None, signature: str | None = None) -> bool:
     """True khi thumbnail chưa tồn tại hoặc nền đang dùng mới hơn thumbnail.
 
     ``background_path`` là file nền call sites truyền vào (ưu tiên tuyệt đối);
     không truyền thì xét đúng thứ tự resolve của ``compose_patch_overlay``:
     ảnh riêng của patch, rồi nền chung của sách, rồi ảnh mặc định. Trước đây
     hàm bỏ qua ``patch.image_path``, khiến bước so mtime kiểm tra sai file.
+
+    Có ``signature`` thì so dấu ghi trong PNG thay cho mtime: mtime không thấy được
+    việc đổi sang ảnh nền cũ hơn, đổi tên sách/tập hay đổi chữ.
     """
     if not out_path.exists():
         return True
+    if signature is not None:
+        return _stored_signature(out_path) != signature
     bg = _resolve_background(book, background_path, patch)
     if bg is None:
         return False
@@ -1269,6 +1601,7 @@ def ensure_patch_overlay(
     book: Book, patch: Patch, font_path: str | None = None, *,
     background_path: str | None = None, out_path: str | None = None, force: bool = False,
     branding: dict | None = None, extra_overlays: list[dict] | None = None,
+    verify: bool = False,
 ) -> str | None:
     """Build overlay config from legacy font_path arg and render if stale.
 
@@ -1277,6 +1610,11 @@ def ensure_patch_overlay(
     ``extra_overlays`` appends caller-supplied text layers (e.g. narrator
     credit) and forces a re-render, since their content can change while the
     background file does not.
+    ``verify`` compares the full content signature instead of the background's
+    mtime; use it wherever the PNG is shown or published as the thumbnail.
+
+    The shared thumbnail file only ever holds the patch's own artwork: a render
+    with another background or extra layers goes to a separate file.
     """
     cfg = parse_overlay_config(book.overlay_config)
     if font_path:
@@ -1286,10 +1624,23 @@ def ensure_patch_overlay(
     if extra_overlays:
         cfg["overlays"] = [*(cfg.get("overlays") or []), *extra_overlays]
         force = True
-    if _resolve_background(book, background_path, patch) is None:
+    background = _resolve_background(book, background_path, patch)
+    if background is None:
         return None
-    output = Path(out_path) if out_path else get_patch_overlay_path(book.id, patch.patch_index)
-    if force or needs_rerender(book, patch, output, background_path):
+    if out_path:
+        output = Path(out_path)
+    elif extra_overlays or background != _resolve_background(book, None, patch):
+        output = (Path(settings.data_root) / "books" / str(book.id) / ".branding"
+                  / f"still_{patch.id}_{_digest(str(background))[:8]}.png")
+    else:
+        output = get_patch_overlay_path(book.id, patch.patch_index)
+    signature = None
+    if verify and not force:
+        try:
+            signature = overlay_signature(book, patch, cfg, background_path, branding)
+        except Exception as exc:  # noqa: BLE001 - còn cách so mtime để dùng tiếp
+            logger.warning("image_overlay: no signature for patch %s: %s", patch.id, exc)
+    if force or needs_rerender(book, patch, output, background_path, signature):
         try:
             render_patch_overlay(book, patch, cfg, str(output), background_path, branding=branding)
         except Exception as exc:
@@ -1327,8 +1678,6 @@ def is_vault_thumbnail(path: str | Path | None) -> bool:
 
 def get_patch_vault_thumbnail_path(book_id: int, patch_index: int, source: Path) -> Path:
     """Tên file mang dấu của ảnh nguồn: đổi ảnh là ra file mới, không cần so mtime."""
-    import hashlib
-
     try:
         stamp = source.stat().st_mtime_ns
     except OSError:
@@ -1362,9 +1711,9 @@ def ensure_patch_thumbnail(
     """Thumbnail YouTube của một tập: ảnh Vault nếu có, nếu không thì overlay chung."""
     source = vault_thumbnail_source(patch)
     if source is None:
-        return ensure_patch_overlay(book, patch, font_path, branding=branding, force=force)
+        return ensure_patch_overlay(book, patch, font_path, branding=branding, force=force, verify=True)
     output = get_patch_vault_thumbnail_path(book.id, patch.patch_index, source)
     return ensure_patch_overlay(
         book, patch, font_path, background_path=str(source), out_path=str(output),
-        force=force, branding=branding,
+        force=force, branding=branding, verify=True,
     )

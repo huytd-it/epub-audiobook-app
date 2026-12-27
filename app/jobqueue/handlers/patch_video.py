@@ -161,14 +161,14 @@ def _account_render_attempt(ctx, patch_id: int, pipeline, recovery_upload_id: in
     return next_attempts
 
 
-def _card_options(config: dict, thumbnail: str | None) -> dict:
-    """kwargs cho generate_background_sequence khi bật chế độ card (thumbnail làm
-    nền, ảnh/video nền thành card nghiêng); {} khi tắt hoặc thiếu thumbnail."""
-    if not config.get("background_card_enabled") or not thumbnail or not Path(thumbnail).is_file():
+def _card_options(config: dict, backdrop: str | None) -> dict:
+    """kwargs cho generate_background_sequence khi bật chế độ card (ảnh gốc sạch làm
+    nền, ảnh/video nền thành card nghiêng); {} khi tắt hoặc thiếu ảnh gốc."""
+    if not config.get("background_card_enabled") or not backdrop or not Path(backdrop).is_file():
         return {}
     low = config.get("background_card_width_min") or video_gen.CARD_WIDTH_RANGE[0]
     high = config.get("background_card_width_max") or video_gen.CARD_WIDTH_RANGE[1]
-    return {"base_image": thumbnail, "card_width_range": (float(low), float(high))}
+    return {"base_image": backdrop, "card_width_range": (float(low), float(high))}
 
 
 def _render_from_snapshot(ctx, patch, book, pipeline: dict, snapshot: dict) -> str:
@@ -189,7 +189,7 @@ def _render_from_snapshot(ctx, patch, book, pipeline: dict, snapshot: dict) -> s
         raise JobFatalError("source_unavailable: invalid render config snapshot")
     branding = snapshot.get("branding") if isinstance(snapshot.get("branding"), dict) else None
     # Thumbnail từ MediaVault chỉ dành cho YouTube (và có thể đã bị đổi ảnh sau khi
-    # enqueue): card/ảnh dự phòng trong video vẫn là overlay chung của sách.
+    # enqueue): ảnh dự phòng trong video vẫn là overlay chung của sách.
     video_still = thumbnail
     if vault_thumb:
         video_still = image_overlay.ensure_patch_overlay(
@@ -207,12 +207,22 @@ def _render_from_snapshot(ctx, patch, book, pipeline: dict, snapshot: dict) -> s
     _step(ctx, 2, "encoding")
     background_type = snapshot.get("background_type", "media")
     image = snapshot.get("image") or video_still
-    if background_type == "media" and (not image or not Path(image).is_file()):
-        raise JobFatalError(f"source_unavailable: background missing: {image}")
     sequence = bool(snapshot.get("sequence"))
     backgrounds = [p for p in snapshot.get("backgrounds") or [] if isinstance(p, str)]
-    if sequence and not backgrounds:
-        raise JobFatalError("source_unavailable: sequence background list empty")
+    if sequence:
+        # Snapshot chụp cả thư mục nền lúc enqueue: vài file bị xoá/đổi tên sau đó
+        # không đáng làm hỏng cả lần render, miễn là còn nền dùng được.
+        if not backgrounds:
+            raise JobFatalError("source_unavailable: sequence background list empty")
+        missing = [p for p in backgrounds if not Path(p).is_file()]
+        if len(missing) == len(backgrounds):
+            raise JobFatalError(f"source_unavailable: all {len(missing)} backgrounds missing: {missing[0]}")
+        if missing:
+            backgrounds = [p for p in backgrounds if p not in set(missing)]
+            ctx.log(f"bỏ qua {len(missing)} nền không còn trên đĩa (còn {len(backgrounds)}): "
+                    + ", ".join(Path(p).name for p in missing[:10]), level=logging.WARNING)
+    elif background_type == "media" and (not image or not Path(image).is_file()):
+        raise JobFatalError(f"source_unavailable: background missing: {image}")
 
     width, height = str(render_config.get("resolution") or "1920x1080").split("x")
     resolution = (int(width), int(height))
@@ -239,7 +249,11 @@ def _render_from_snapshot(ctx, patch, book, pipeline: dict, snapshot: dict) -> s
     seq_config = snapshot.get("sequence_config") or {}
     waveform_config = seq_config
     # Snapshot cũ (trước khi có card) không mang khoá này -> render như trước.
-    card = _card_options(seq_config, video_still)
+    # Snapshot chưa có card_backdrop (hoặc ảnh đã bị xoá) thì tra lại ảnh gốc hiện tại.
+    backdrop = snapshot.get("card_backdrop")
+    if not backdrop or not Path(backdrop).is_file():
+        backdrop = image_overlay.clean_backdrop(book, patch)
+    card = _card_options(seq_config, backdrop)
 
     # Transparent branding layers (plus a moving-watermark sidecar) for FFmpeg.
     branding_overlay_path = save_video_branding(
@@ -301,9 +315,6 @@ def _render_from_snapshot(ctx, patch, book, pipeline: dict, snapshot: dict) -> s
                     branding_overlay_path=branding_overlay_path,
                 )
         elif sequence:
-            for bg in backgrounds:
-                if not Path(bg).is_file():
-                    raise JobFatalError(f"source_unavailable: background missing: {bg}")
             video_gen.generate_background_sequence(
                 backgrounds, audio, target,
                 image_duration=float(seq_config.get("image_duration_seconds", 15)),
@@ -319,7 +330,7 @@ def _render_from_snapshot(ctx, patch, book, pipeline: dict, snapshot: dict) -> s
                 branding_overlay_path=branding_overlay_path, **card,
             )
         elif card and video_gen.is_video_background(image):
-            # Một video nền duy nhất: vẫn đặt thành card trên thumbnail.
+            # Một video nền duy nhất: vẫn đặt thành card trên ảnh gốc.
             video_gen.generate_background_sequence(
                 [image], audio, target,
                 image_duration=float(seq_config.get("image_duration_seconds", 15)),
@@ -540,12 +551,10 @@ def handle(ctx) -> dict:
                 resolution, branding,
                 Path(settings.data_root) / "books" / str(book.id) / ".branding" / f"branding_{patch.id}.png",
                 text_overlays=config.get("video_text_overlays"), book=book, patch=patch)
-            card_thumbnail = None
+            backdrop = None
             if config.get("background_card_enabled") and (sequence or video_gen.is_video_background(raw_bg)):
-                card_thumbnail = image_overlay.ensure_patch_overlay(
-                    book, patch, settings.default_font_path or None, branding=branding,
-                    extra_overlays=image_overlay.narrator_credit_overlays(book, config, patch))
-            card = _card_options(config, card_thumbnail)
+                backdrop = image_overlay.card_backdrop(book, patch, config)
+            card = _card_options(config, backdrop)
 
             # Legacy path không có snapshot: dùng audio đã resolve (chỉ-đọc)
             _audio = _resolved_audio

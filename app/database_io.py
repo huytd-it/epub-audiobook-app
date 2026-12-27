@@ -102,6 +102,7 @@ def _table_order() -> list[str]:
         "batches",
         "material_cache",
         "sound_effect",
+        "overlay_template",
     ]
 
 

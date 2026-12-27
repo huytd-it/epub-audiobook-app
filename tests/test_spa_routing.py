@@ -18,6 +18,17 @@ def test_spa_document_and_form_redirect_targets(monkeypatch):
     assert redirected_fetch.text == "<html>studio</html>"
 
 
+def test_overlay_template_pages_open_directly(monkeypatch):
+    from app import main
+    from fastapi.responses import HTMLResponse
+
+    monkeypatch.setattr(main, "_spa_index", lambda: HTMLResponse("<html>studio</html>"))
+    client = TestClient(app)
+    for path in ("/overlay-templates", "/overlay-templates/new", "/overlay-templates/12"):
+        assert client.get(path).text == "<html>studio</html>"
+    assert client.get("/overlay-templates/abc").status_code == 404
+
+
 def test_missing_api_and_assets_are_not_spa_documents():
     client = TestClient(app)
     for path in ("/api/missing", "/assets/missing.js"):

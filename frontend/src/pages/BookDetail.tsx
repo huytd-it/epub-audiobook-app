@@ -7,6 +7,7 @@ import {
   FileText,
   Film,
   Layers,
+  Link2,
   Mic,
   Pencil,
   RotateCcw,
@@ -375,6 +376,307 @@ function DescriptionUpdateDialog({
   );
 }
 
+type YoutubeRemapItem = {
+  patch_id: number;
+  patch_index: number;
+  name: string;
+  chapter_no_start?: number | null;
+  chapter_no_end?: number | null;
+  title: string;
+  youtube_video_id: string;
+  youtube_url: string;
+  source: "upload" | "legacy";
+  source_id: number;
+  upload_id: number | null;
+  video_id: number | null;
+  match: string;
+  status: "create" | "update" | "unchanged" | "skip";
+  reason: string | null;
+  will_create_upload: boolean;
+  previous_youtube_video_id: string | null;
+};
+
+type YoutubeRemapDuplicate = {
+  patch_id: number;
+  patch_index: number;
+  youtube_video_id: string;
+  title: string;
+  source: string;
+  source_id: number;
+  kept_youtube_video_id: string;
+  reason: string;
+};
+
+type YoutubeRemapUnresolved = {
+  source: string;
+  upload_id: number | null;
+  video_id: number | null;
+  title: string;
+  youtube_video_id: string;
+  reason: string;
+};
+
+type YoutubeRemapResult = {
+  book_id: number;
+  dry_run: boolean;
+  counts: {
+    create: number;
+    update: number;
+    unchanged: number;
+    skip: number;
+    applied: number;
+    failed: number;
+    matched: number;
+    duplicate: number;
+    unresolved: number;
+  };
+  items: YoutubeRemapItem[];
+  duplicates: YoutubeRemapDuplicate[];
+  unresolved: YoutubeRemapUnresolved[];
+};
+
+const REMAP_STATUS_LABEL: Record<YoutubeRemapItem["status"], string> = {
+  create: "Gắn mới",
+  update: "Cập nhật",
+  unchanged: "Giữ nguyên",
+  skip: "Bỏ qua",
+};
+
+const REMAP_STATUS_CLASS: Record<YoutubeRemapItem["status"], string> = {
+  create: "border-emerald-200 bg-emerald-50 text-emerald-700",
+  update: "border-amber-200 bg-amber-50 text-amber-800",
+  unchanged: "border-border bg-muted text-muted-foreground",
+  skip: "border-red-200 bg-red-50 text-red-700",
+};
+
+const REMAP_MATCH_LABEL: Record<string, string> = {
+  episode: "số tập",
+  chapter: "khoảng chương",
+  legacy_link: "link video cũ",
+  source: "nguồn render",
+};
+
+const REMAP_REASON_LABEL: Record<string, string> = {
+  pipeline_active: "pipeline đang chạy",
+  sync_published_stage: "đồng bộ stage published",
+};
+
+const REMAP_UNRESOLVED_LABEL: Record<string, string> = {
+  missing_title: "thiếu tiêu đề",
+  book_has_no_patches: "sách chưa có patch",
+  no_episode_or_chapter: "không thấy số tập/khoảng chương",
+  episode_missing: "không có tập tương ứng",
+  chapter_ambiguous: "khoảng chương trùng nhiều patch",
+  chapter_out_of_range: "khoảng chương ngoài phạm vi",
+  multiple_episodes: "nhiều số tập",
+  already_linked_other_patch: "video đã gắn patch khác",
+  youtube_id_other_book: "YouTube ID thuộc sách khác",
+  conflicting_patches: "cùng YouTube ID khớp nhiều patch",
+};
+
+/** Dò tiêu đề các video YouTube đã upload (và bảng videos cũ) để gắn lại URL
+ * video với đúng patch. Chạy dry-run trước để xem kế hoạch rồi mới áp dụng. */
+function YoutubeRemapDialog({
+  bookId,
+  open,
+  onOpenChange,
+  onDone,
+}: {
+  bookId: string;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  onDone: () => void;
+}) {
+  const [preview, setPreview] = useState<YoutubeRemapResult>();
+  const [busy, setBusy] = useState<"preview" | "apply">();
+
+  const send = (dryRun: boolean) =>
+    postJson<YoutubeRemapResult>(`/books/${bookId}/patches/youtube-remap`, { dry_run: dryRun });
+
+  const runPreview = useCallback(async () => {
+    setBusy("preview");
+    try {
+      setPreview(await postJson<YoutubeRemapResult>(`/books/${bookId}/patches/youtube-remap`, { dry_run: true }));
+    } catch (err) {
+      showToast(errorText(err));
+    } finally {
+      setBusy(undefined);
+    }
+  }, [bookId]);
+
+  useEffect(() => {
+    if (!open) return;
+    setPreview(undefined);
+    void runPreview();
+  }, [open, runPreview]);
+
+  const apply = async () => {
+    setBusy("apply");
+    try {
+      const result = await send(false);
+      const counts = result.counts;
+      showToast(
+        `Đã mapping ${counts.applied} video YouTube: ${counts.create} gắn mới, ${counts.update} cập nhật, ${counts.unchanged} giữ nguyên` +
+          (counts.skip ? `, ${counts.skip} bỏ qua` : "") +
+          (counts.duplicate ? ` · ${counts.duplicate} trùng slot` : "") +
+          (counts.unresolved ? ` · ${counts.unresolved} chưa khớp` : "") +
+          "."
+      );
+      onOpenChange(false);
+      onDone();
+    } catch (err) {
+      showToast(errorText(err));
+    } finally {
+      setBusy(undefined);
+    }
+  };
+
+  const pending = (preview?.counts.create ?? 0) + (preview?.counts.update ?? 0);
+  const counts = preview?.counts;
+
+  return (
+    <Dialog open={open} onOpenChange={(next) => !busy && onOpenChange(next)}>
+      <DialogContent className="max-h-[90vh] max-w-3xl overflow-auto">
+        <DialogHeader>
+          <DialogTitle>Mapping lại URL video YouTube theo tên video</DialogTitle>
+          <DialogDescription>
+            Dò tiêu đề video đã upload (và video cũ trong bảng videos) để gắn lại đúng patch theo khoảng chương hoặc số
+            tập. Không gọi YouTube API; chỉ cập nhật liên kết trong DB.
+          </DialogDescription>
+        </DialogHeader>
+
+        <div className="space-y-3">
+          {busy === "preview" && !preview && (
+            <div className="py-6 text-center text-xs text-muted-foreground">Đang dò tên video...</div>
+          )}
+
+          {preview && counts && (
+            <>
+              <div className="flex flex-wrap gap-1.5 text-[11px]">
+                <span className="rounded border border-border px-1.5 py-0.5">Khớp {counts.matched}</span>
+                <span className="rounded border border-emerald-200 bg-emerald-50 px-1.5 py-0.5 text-emerald-700">
+                  Gắn mới {counts.create}
+                </span>
+                <span className="rounded border border-amber-200 bg-amber-50 px-1.5 py-0.5 text-amber-800">
+                  Cập nhật {counts.update}
+                </span>
+                <span className="rounded border border-border bg-muted px-1.5 py-0.5 text-muted-foreground">
+                  Giữ nguyên {counts.unchanged}
+                </span>
+                {counts.skip > 0 && (
+                  <span className="rounded border border-red-200 bg-red-50 px-1.5 py-0.5 text-red-700">
+                    Bỏ qua {counts.skip}
+                  </span>
+                )}
+                {counts.duplicate > 0 && (
+                  <span className="rounded border border-amber-200 bg-amber-50 px-1.5 py-0.5 text-amber-800">
+                    Trùng slot {counts.duplicate}
+                  </span>
+                )}
+                {counts.unresolved > 0 && (
+                  <span className="rounded border border-red-200 bg-red-50 px-1.5 py-0.5 text-red-700">
+                    Chưa khớp {counts.unresolved}
+                  </span>
+                )}
+              </div>
+
+              {preview.items.length > 0 ? (
+                <div className="max-h-72 space-y-1.5 overflow-auto rounded-md border border-border p-2">
+                  {preview.items.map((item) => (
+                    <div
+                      key={`${item.patch_id}-${item.youtube_video_id}`}
+                      className="rounded border border-border/70 px-2.5 py-2 text-xs"
+                    >
+                      <div className="flex items-center gap-2">
+                        <span className="font-mono text-[11px] text-muted-foreground">#{item.patch_index + 1}</span>
+                        <span className="min-w-0 flex-1 truncate font-medium" title={item.name}>
+                          {item.name || `Patch ${item.patch_index + 1}`}
+                        </span>
+                        <span
+                          className={cn(
+                            "shrink-0 rounded border px-1.5 py-0.5 text-[10px] font-medium",
+                            REMAP_STATUS_CLASS[item.status]
+                          )}
+                        >
+                          {REMAP_STATUS_LABEL[item.status]}
+                        </span>
+                      </div>
+                      <div className="mt-1 flex min-w-0 items-center gap-1.5 text-[11px] text-muted-foreground">
+                        <a
+                          href={item.youtube_url}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="shrink-0 font-mono text-primary hover:underline"
+                          title={item.title || item.youtube_video_id}
+                        >
+                          {item.youtube_video_id}
+                        </a>
+                        <span className="truncate">{item.title || "(không có tiêu đề)"}</span>
+                      </div>
+                      <div className="mt-0.5 flex flex-wrap items-center gap-x-2 text-[10px] text-muted-foreground">
+                        <span>khớp: {REMAP_MATCH_LABEL[item.match] || item.match}</span>
+                        <span>nguồn: {item.source === "upload" ? "youtube_uploads" : "videos cũ"}</span>
+                        {item.will_create_upload && <span>· tạo dòng upload hoàn tất</span>}
+                        {item.reason && <span>· {REMAP_REASON_LABEL[item.reason] || item.reason}</span>}
+                        {item.previous_youtube_video_id && item.previous_youtube_video_id !== item.youtube_video_id && (
+                          <span>· thay cho {item.previous_youtube_video_id}</span>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <div className="rounded-md border border-border bg-muted/30 px-3 py-2 text-xs text-muted-foreground">
+                  Không tìm thấy video YouTube nào khớp với các patch của sách này.
+                </div>
+              )}
+
+              {preview.duplicates.length > 0 && (
+                <div className="rounded-md border border-amber-200 bg-amber-50 p-2.5 text-xs text-amber-900">
+                  <div className="font-medium">Trùng slot ({preview.duplicates.length})</div>
+                  <ul className="mt-1 list-disc space-y-0.5 pl-4">
+                    {preview.duplicates.map((dup, idx) => (
+                      <li key={`${dup.patch_id}-${dup.youtube_video_id}-${idx}`}>
+                        Tập {dup.patch_index + 1}: giữ <span className="font-mono">{dup.kept_youtube_video_id}</span>, bỏ{" "}
+                        <span className="font-mono">{dup.youtube_video_id}</span>
+                        {dup.title ? ` — ${dup.title}` : ""}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+
+              {preview.unresolved.length > 0 && (
+                <div className="rounded-md border border-border bg-muted/30 p-2.5 text-xs">
+                  <div className="font-medium">Chưa khớp ({preview.unresolved.length})</div>
+                  <ul className="mt-1 list-disc space-y-0.5 pl-4 text-muted-foreground">
+                    {preview.unresolved.map((item, idx) => (
+                      <li key={`${item.source}-${item.upload_id ?? item.video_id ?? idx}`}>
+                        {item.title || "(không tiêu đề)"}
+                        {item.youtube_video_id ? ` · ${item.youtube_video_id}` : ""} ·{" "}
+                        {REMAP_UNRESOLVED_LABEL[item.reason] || item.reason}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+            </>
+          )}
+        </div>
+
+        <DialogFooter>
+          <Button variant="outline" disabled={Boolean(busy)} onClick={() => void runPreview()}>
+            {busy === "preview" ? "Đang dò..." : "Xem trước lại"}
+          </Button>
+          <Button disabled={Boolean(busy) || !pending} onClick={() => void apply()}>
+            {busy === "apply" ? "Đang gắn..." : `Áp dụng ${pending} thay đổi`}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
 export function BookDetail() {
   const { id } = useParams();
   const bookId = id || "";
@@ -408,6 +710,7 @@ export function BookDetail() {
   const [reimporting, setReimporting] = useState(false);
   const [chunkUploadOpen, setChunkUploadOpen] = useState(false);
   const [descriptionTargets, setDescriptionTargets] = useState<number[]>([]);
+  const [youtubeRemapOpen, setYoutubeRemapOpen] = useState(false);
   const [automation, setAutomation] = useState<BatchAutomation>(DEFAULT_AUTOMATION);
   const [settings, setSettings] = useState<AudioSettings>({
     modelId: "edge-tts",
@@ -448,7 +751,7 @@ export function BookDetail() {
   const paused =
     previewOpen || configOpen || chapterOpen || normalizeOpen || renameOpen || batchOpen || sourceOpen ||
     reimportOpen || chunkUploadOpen || resetVoiceTargets.length > 0 || descriptionTargets.length > 0 ||
-    busyCount > 0;
+    youtubeRemapOpen || busyCount > 0;
   const { data, exports, pipeline, loading, error, live, setLive, updatedAt, refreshing, refresh } = useBookDetail(
     bookId,
     paused
@@ -1020,12 +1323,6 @@ export function BookDetail() {
         : 0;
   return (
     <div className={cn("space-y-5")} style={bottomReserve ? { paddingBottom: bottomReserve } : undefined}>
-      <Button asChild variant="ghost" size="sm" className="-mb-2 px-0">
-        <Link to="/books" className="gap-1.5 text-xs">
-          <ArrowLeft className="h-3.5 w-3.5" /> Trở lại Thư viện
-        </Link>
-      </Button>
-
       <Header
         title={
           <span className="flex flex-wrap items-center gap-2">
@@ -1152,6 +1449,16 @@ export function BookDetail() {
           >
             <FileText className="h-3.5 w-3.5" /> Description
           </Button>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            disabled={!patches.length || Boolean(running)}
+            title="Dò tên video YouTube đã upload và gắn lại URL video với patch tương ứng"
+            onClick={() => setYoutubeRemapOpen(true)}
+          >
+            <Link2 className="h-3.5 w-3.5" /> Mapping YouTube
+          </Button>
           <Button type="button" variant="outline" size="sm" onClick={() => openConfig("audio")}>
             <Settings className="h-3.5 w-3.5" /> Cấu hình
           </Button>
@@ -1229,10 +1536,14 @@ export function BookDetail() {
       )}
 
       {tab === "thumbnail" && (
-        <div className="space-y-4">
-          <VaultThumbsPanel bookId={bookId} onMessage={showToast} />
-          <OverlayEditor bookId={bookId} bookTitle={data.book.title} patchIds={patchIds} onMessage={showToast} onSaved={refresh} />
-        </div>
+        <OverlayEditor
+          bookId={bookId}
+          bookTitle={data.book.title}
+          patchIds={patchIds}
+          onMessage={showToast}
+          onSaved={refresh}
+          vaultPanel={<VaultThumbsPanel bookId={bookId} onMessage={showToast} />}
+        />
       )}
 
       {tab === "ai" && (
@@ -1333,6 +1644,13 @@ export function BookDetail() {
         patchIds={descriptionTargets}
         open={descriptionTargets.length > 0}
         onOpenChange={(open) => !open && setDescriptionTargets([])}
+        onDone={refresh}
+      />
+
+      <YoutubeRemapDialog
+        bookId={bookId}
+        open={youtubeRemapOpen}
+        onOpenChange={setYoutubeRemapOpen}
         onDone={refresh}
       />
 

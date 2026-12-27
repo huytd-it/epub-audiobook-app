@@ -6,7 +6,16 @@ export type ComboboxOption = {
   value: string;
   label: string;
   description?: string;
+  /** Kiểu chữ riêng của lựa chọn (vd. xem trước font), áp cho cả ô nhập khi đang được chọn. */
+  style?: React.CSSProperties;
+  /** Chuỗi dùng để lọc thay cho label + value + description. */
+  searchText?: string;
 };
+
+/** Bỏ dấu + thường hoá để gõ "viet tay" vẫn ra "Viết tay". */
+function searchKey(text: string) {
+  return text.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLocaleLowerCase("vi-VN").replace(/đ/g, "d");
+}
 
 type NativeInputProps = Omit<
   React.InputHTMLAttributes<HTMLInputElement>,
@@ -53,10 +62,10 @@ export function Combobox({
 
   const selected = options.find((option) => option.value === value);
   const filtered = useMemo(() => {
-    const needle = query.trim().toLocaleLowerCase("vi-VN");
+    const needle = searchKey(query.trim());
     if (!needle) return options;
     return options.filter((option) =>
-      `${option.label} ${option.value} ${option.description || ""}`.toLocaleLowerCase("vi-VN").includes(needle)
+      searchKey(option.searchText ?? `${option.label} ${option.value} ${option.description || ""}`).includes(needle)
     );
   }, [options, query]);
 
@@ -166,6 +175,7 @@ export function Combobox({
             setActiveIndex(0);
           }}
           onKeyDown={handleKeyDown}
+          style={open ? undefined : selected?.style}
           className={cn(
             "h-9 w-full rounded-md border border-input bg-background py-1 pl-9 pr-9 text-sm shadow-xs outline-none transition focus:border-primary focus:ring-2 focus:ring-primary/15 disabled:cursor-not-allowed disabled:opacity-50",
             inputClassName
@@ -197,11 +207,15 @@ export function Combobox({
                   )}
                   onMouseEnter={() => setActiveIndex(index)}
                   onPointerDown={(event) => event.preventDefault()}
-                  onClick={() => choose(option)}
+                  onClick={(event) => {
+                    // Trong <label>, click sẽ được chuyển tiếp tới ô nhập và mở lại danh sách.
+                    event.preventDefault();
+                    choose(option);
+                  }}
                 >
                   <Check className={cn("h-3.5 w-3.5 shrink-0 text-primary", !isSelected && "invisible")} />
                   <span className="min-w-0 flex-1">
-                    <span className="block truncate">{option.label}</span>
+                    <span className={cn("block", option.style ? "break-words" : "truncate")} style={option.style}>{option.label}</span>
                     {option.description && (
                       <span className="block truncate font-mono text-[10px] text-muted-foreground">
                         {option.description}

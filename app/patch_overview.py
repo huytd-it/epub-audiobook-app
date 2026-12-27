@@ -9,9 +9,13 @@ import logging
 import math
 import sqlite3
 from collections import defaultdict
+from types import SimpleNamespace
 
+from app.image_overlay import thumbnail_version
 from app.jobqueue.backfill import enqueue_pending_patch_jobs
 from app.patch_publishing import continue_patch_automation
+from app.production_defaults import get_effective_branding_config
+from app.repository import get_book
 
 logger = logging.getLogger(__name__)
 
@@ -55,7 +59,7 @@ def classify_patch(row: dict, live_job: dict | None) -> str:
 _OVERVIEW_SQL = """
 SELECT p.id, p.book_id, p.patch_index, p.name, p.status, p.chapter_start, p.chapter_end,
        p.chapter_no_start, p.chapter_no_end, p.chunk_count, p.next_chunk_index,
-       p.error_message, p.audio_path, p.image_path, p.updated_at,
+       p.error_message, p.audio_path, p.image_path, p.thumbnail_image_path, p.updated_at,
        b.title AS book_title, b.updated_at AS book_updated_at,
        b.auto_create_video, b.auto_upload_youtube,
        pp.stage, pp.video_status, pp.upload_status, pp.last_error, pp.thumbnail_status,
@@ -100,6 +104,7 @@ def _item(row: dict) -> dict:
         "status": row["status"], "phase": row["phase"],
         "has_patch_image": bool(row["image_path"]),
         "thumbnail_status": row["thumbnail_status"] or "pending",
+        "thumbnail_version": row.get("thumbnail_version"),
         "chunk_count": row["chunk_count"], "next_chunk_index": row["next_chunk_index"],
         "error_message": row["error_message"] or row["upload_error"] or row["last_error"],
         "pipeline": None if row["stage"] is None else {
@@ -110,6 +115,16 @@ def _item(row: dict) -> dict:
         "live_job": row["live_job"],
         "updated_at": row["updated_at"],
     }
+
+
+def _add_thumbnail_versions(conn: sqlite3.Connection, rows: list[dict]) -> None:
+    books: dict[int, tuple] = {}
+    for row in rows:
+        if row["book_id"] not in books:
+            book = get_book(conn, row["book_id"])
+            books[row["book_id"]] = (book, get_effective_branding_config(conn, book))
+        book, branding = books[row["book_id"]]
+        row["thumbnail_version"] = thumbnail_version(book, SimpleNamespace(**row), branding)
 
 
 def list_patch_overview(conn: sqlite3.Connection, *, group: str = "unfinished",
@@ -138,8 +153,10 @@ def list_patch_overview(conn: sqlite3.Connection, *, group: str = "unfinished",
     total_pages = max(1, math.ceil(total / per_page))
     page = max(1, min(page, total_pages))
     start = (page - 1) * per_page
+    shown = rows[start:start + per_page]
+    _add_thumbnail_versions(conn, shown)
     return {
-        "items": [_item(r) for r in rows[start:start + per_page]],
+        "items": [_item(r) for r in shown],
         "counts": counts, "total": total, "page": page, "per_page": per_page,
         "total_pages": total_pages,
         "books": [{"id": bid, "title": title} for bid, title in books],

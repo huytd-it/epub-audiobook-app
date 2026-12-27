@@ -20,6 +20,7 @@ from fastapi.responses import FileResponse, RedirectResponse
 from app import media_library
 from app.config import settings
 from app.deps import locked_conn
+from app.http_cache import revalidated_file
 
 router = APIRouter()
 
@@ -85,6 +86,7 @@ def list_photos(
         key=lambda p: p.name.lower())
     return {
         "items": [{"name": p.name, "path": str(p.resolve()), "size": p.stat().st_size,
+                   "modified": p.stat().st_mtime,
                    "is_video": p.suffix.lower() in ALLOWED_VIDEO_EXTENSIONS}
                   for p in files[offset:offset + limit]],
         "total": len(files),
@@ -95,12 +97,12 @@ def list_photos(
 
 
 @router.get("/photos/file/{name}")
-def serve_photo(name: str, folder: str = Query(default="")):
+def serve_photo(request: Request, name: str, folder: str = Query(default="")):
     p = _safe_photo_path(name, folder)
     if not p.exists() or not p.is_file():
         raise HTTPException(status_code=404, detail="Không tìm thấy ảnh")
     media = _MIME_MAP.get(p.suffix.lower(), "application/octet-stream")
-    return FileResponse(str(p), media_type=media)
+    return revalidated_file(request, p, media)
 
 
 @router.post("/photos/upload")

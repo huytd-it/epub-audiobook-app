@@ -1,6 +1,6 @@
 import React from "react";
 import { Captions } from "lucide-react";
-import { useFontCatalog } from "@/lib/fonts";
+import { FontFamilySelect } from "@/components/common/FontSelect";
 import { VideoConfig } from "./types";
 import { CheckField, Field, selectClass } from "./parts";
 
@@ -48,11 +48,7 @@ export function SubtitleFields({
   onChange: (patch: Partial<SubtitleConfig>) => void;
   description?: React.ReactNode;
 }) {
-  const catalog = useFontCatalog();
   const fontFamily = config.subtitle_font_family || "Segoe UI";
-  // Font Windows + font Google bundle của dự án (backend /api/fonts).
-  const families = Array.from(new Set([...SUBTITLE_FONT_FAMILIES, ...catalog.subtitle_families]));
-  const fontOptions = families.includes(fontFamily) ? families : [fontFamily, ...families];
   const padding = config.subtitle_background_padding ?? 16;
   const box = config.subtitle_background_enabled;
 
@@ -81,18 +77,11 @@ export function SubtitleFields({
           </select>
         </Field>
         <Field label="Font chữ">
-          <select
-            className={selectClass}
-            style={{ fontFamily }}
+          <FontFamilySelect
             value={fontFamily}
-            onChange={(event) => onChange({ subtitle_font_family: event.target.value })}
-          >
-            {fontOptions.map((name) => (
-              <option key={name} value={name} style={{ fontFamily: name }}>
-                {name}
-              </option>
-            ))}
-          </select>
+            families={SUBTITLE_FONT_FAMILIES}
+            onChange={(subtitle_font_family) => onChange({ subtitle_font_family })}
+          />
         </Field>
         <Field label={`Cỡ chữ: ${config.subtitle_font_size}`}>
           <input

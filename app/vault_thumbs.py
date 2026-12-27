@@ -50,10 +50,12 @@ def new_run_dir(book_id: int) -> tuple[str, Path]:
     return path.name, path
 
 
-def frames_per_video(targets: int, videos: int) -> int:
+def frames_per_video(targets: int, videos: int, multiplier: int = 1) -> int:
     if videos <= 0:
         return 0
-    return max(1, min(100, math.ceil(max(targets, 1) * SPARE_RATIO / videos)))
+    mult = max(1, int(multiplier or 1))
+    wanted = max(targets, 1) * mult
+    return max(1, math.ceil(wanted / videos))
 
 
 # ----------------------------------------------------------------- tập đích
@@ -139,9 +141,10 @@ def _source_for(base: str, sources: list[dict]) -> dict | None:
 def import_run(conn: sqlite3.Connection, book_id: int, run_id: str, run_dir: Path,
                sources: list[dict]) -> int:
     """Ghi các ảnh trong thư mục lượt vào kho của sách; trả số ảnh mới."""
-    added = 0
     if not run_dir.is_dir():
         return 0
+    # Đọc hết ảnh trước rồi mới ghi, để không giữ write lock trong lúc giải mã.
+    rows: list[tuple] = []
     for file in sorted(run_dir.iterdir()):
         if file.suffix.lower() not in IMAGE_SUFFIXES or ".partial." in file.name:
             continue
@@ -153,19 +156,21 @@ def import_run(conn: sqlite3.Connection, book_id: int, run_id: str, run_dir: Pat
             logger.warning("vault_thumbs: không đọc được ảnh %s", file, exc_info=True)
             continue
         asset_id = (source or {}).get("asset_id")
-        cur = conn.execute(
-            """INSERT OR IGNORE INTO thumb_pool_image
-                   (book_id, path, run_id, source_asset_id, source_post_id, source_key,
-                    source_title, source_author, frame_no, width, height, dhash, created_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (book_id, str(file), run_id, asset_id, (source or {}).get("post_id"),
-             str(asset_id or (parsed[0] if parsed else file.stem)),
-             str((source or {}).get("title") or "")[:300], str((source or {}).get("author") or "")[:120],
-             parsed[1] if parsed else 0, width, height, digest, _now()),
-        )
-        added += cur.rowcount or 0
+        rows.append((
+            book_id, str(file), run_id, asset_id, (source or {}).get("post_id"),
+            str(asset_id or (parsed[0] if parsed else file.stem)),
+            str((source or {}).get("title") or "")[:300], str((source or {}).get("author") or "")[:120],
+            parsed[1] if parsed else 0, width, height, digest, _now(),
+        ))
+    cur = conn.executemany(
+        """INSERT OR IGNORE INTO thumb_pool_image
+               (book_id, path, run_id, source_asset_id, source_post_id, source_key,
+                source_title, source_author, frame_no, width, height, dhash, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        rows,
+    )
     conn.commit()
-    return added
+    return max(cur.rowcount, 0)
 
 
 # -------------------------------------------------------------------- gán ảnh
@@ -249,7 +254,12 @@ def plan_assignment(pool: list[dict], targets: list[Patch], neighbours: dict[int
 
 
 def release_orphans(conn: sqlite3.Connection, book_id: int) -> None:
-    """Trả về kho các ảnh gắn với tập đã bị xoá/tạo lại."""
+    """Trả về kho các ảnh gắn với tập đã bị xoá/tạo lại.
+
+    Commit ngay: hàm này còn được gọi từ read path (candidate_images của endpoint
+    GET). Với connection dùng chung của app, câu UPDATE không commit sẽ giữ write
+    lock vĩnh viễn và mọi writer khác đều báo "database is locked".
+    """
     conn.execute(
         """UPDATE thumb_pool_image SET patch_id=NULL
             WHERE book_id=? AND patch_id IS NOT NULL AND NOT EXISTS (
@@ -257,6 +267,7 @@ def release_orphans(conn: sqlite3.Connection, book_id: int) -> None:
                      AND p.thumbnail_image_path=thumb_pool_image.path)""",
         (book_id,),
     )
+    conn.commit()
 
 
 def assign(conn: sqlite3.Connection, book_id: int, targets: list[Patch],
@@ -289,6 +300,57 @@ def clear(conn: sqlite3.Connection, patch: Patch) -> None:
     conn.execute("UPDATE patch SET thumbnail_image_path=NULL, updated_at=? WHERE id=?", (_now(), patch.id))
     conn.commit()
 
+
+def candidate_images(conn: sqlite3.Connection, book_id: int, patch: Patch, *, limit: int = 48) -> list[dict]:
+    """Các ứng viên cho một tập: ảnh hiện tại trước, kế đến ảnh tự do trong kho.
+
+    Thứ tự: ảnh chính của tập -> gần trùng ít nhất với ảnh chính đang dùng của
+    các tập kề -> các ảnh còn lại theo id. Ảnh đang gắn tập khác không đưa vào
+    danh sách (tránh tranh chấp).
+    """
+    release_orphans(conn, book_id)
+    rows = conn.execute(
+        """SELECT t.* FROM thumb_pool_image t
+            WHERE t.book_id=? AND (t.patch_id IS NULL OR t.patch_id=?)
+            ORDER BY t.id""",
+        (book_id, patch.id),
+    ).fetchall()
+    pool = [dict(r) for r in rows if Path(r["path"]).is_file()]
+    current_key = None
+    for row in pool:
+        if row["patch_id"] == patch.id and patch.thumbnail_image_path == row["path"]:
+            current_key = row["source_key"]
+            break
+    neighbours = _current_keys(conn, book_id)
+    neighbour_keys = {neighbours.get(patch.patch_index - 1), neighbours.get(patch.patch_index + 1)}
+    current_hash = None
+    for row in pool:
+        if row["patch_id"] == patch.id and patch.thumbnail_image_path == row["path"]:
+            current_hash = row["dhash"]
+            break
+
+    def score(img: dict) -> tuple:
+        is_current = 0 if (img["patch_id"] == patch.id and patch.thumbnail_image_path == img["path"]) else 1
+        same_source_neighbour = 1 if img["source_key"] in neighbour_keys else 0
+        dist = hamming(img["dhash"], current_hash) if current_hash else 0
+        return (is_current, same_source_neighbour, -dist, img["id"])
+
+    pool.sort(key=score)
+    out = []
+    for img in pool[:max(1, int(limit))]:
+        out.append({
+            "id": img["id"],
+            "path": img["path"],
+            "source_key": img["source_key"],
+            "source_title": img["source_title"] or "",
+            "source_author": img["source_author"] or "",
+            "frame_no": img["frame_no"] or 0,
+            "width": img["width"] or 0,
+            "height": img["height"] or 0,
+            "is_current": bool(img["patch_id"] == patch.id and patch.thumbnail_image_path == img["path"]),
+            "assigned_here": bool(img["patch_id"] == patch.id),
+        })
+    return out
 
 def set_image(conn: sqlite3.Connection, patch: Patch, image_id: int) -> dict:
     """Gán đúng một ảnh trong kho cho một tập (đổi chỗ nếu ảnh đang ở tập khác)."""

@@ -188,3 +188,49 @@ def test_bundled_font_file_blocks_path_escape():
 
 def test_subtitle_fontsdir_points_at_bundled_fonts():
     assert Path(video_gen._SUBTITLE_FONTS_DIR) == font_catalog.BUNDLED_FONT_DIR
+
+
+# --- nền card là ảnh gốc sạch ----------------------------------------------------------
+
+def _backdrop_fixture(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    default = tmp_path / "default.png"
+    art = tmp_path / "art.png"
+    for path in (default, art):
+        Image.new("RGB", (320, 180), (10, 20, 30)).save(path)
+    monkeypatch.setattr(image_overlay.settings, "default_background_image", str(default))
+    monkeypatch.setattr(image_overlay.settings, "data_root", str(tmp_path / "data"))
+    book = SimpleNamespace(id=5, title="Truyện", background_image_path=str(art), overlay_config=None)
+    patch = SimpleNamespace(id=9, patch_index=0, image_path=None, name="Tập 1",
+                            chapter_start=0, chapter_end=4)
+    return book, patch, art, default
+
+
+def test_clean_backdrop_uses_source_artwork_not_the_thumbnail(tmp_path, monkeypatch):
+    book, patch, art, default = _backdrop_fixture(tmp_path, monkeypatch)
+    assert image_overlay.clean_backdrop(book, patch) == str(art)
+    own = tmp_path / "own.png"
+    Image.new("RGB", (32, 18)).save(own)
+    patch.image_path = str(own)
+    assert image_overlay.clean_backdrop(book, patch) == str(own)
+    patch.image_path, book.background_image_path = None, str(tmp_path / "gone.png")
+    assert image_overlay.clean_backdrop(book, patch) == str(default)
+
+
+def test_clean_backdrop_skips_video_files(tmp_path, monkeypatch):
+    book, patch, art, _ = _backdrop_fixture(tmp_path, monkeypatch)
+    clip = tmp_path / "clip.mp4"
+    clip.write_bytes(b"x")
+    patch.image_path = str(clip)
+    assert image_overlay.clean_backdrop(book, patch) == str(art)
+
+
+def test_card_backdrop_only_adds_the_opt_in_narrator_credit(tmp_path, monkeypatch):
+    book, patch, art, _ = _backdrop_fixture(tmp_path, monkeypatch)
+    monkeypatch.setattr(image_overlay, "resolve_narrator_credit", lambda *a: "Giọng đọc: An")
+    assert image_overlay.card_backdrop(book, patch, {}) == str(art)
+    out = image_overlay.card_backdrop(book, patch, {"narrator_credit_enabled": True})
+    assert out != str(art) and Path(out).is_file()
+    # Không đụng tới thumbnail của tập.
+    assert not image_overlay.get_patch_overlay_path(book.id, patch.patch_index).exists()

@@ -422,9 +422,11 @@ def _branded_render_inputs(tmp_path, motion: str):
     Image.new("RGB", (320, 180), (20, 40, 160)).save(bg)
     logo = _make_logo(str(tmp_path / "logo.png"), size=(40, 40))
     branding = validate_branding_config({
-        "watermark": {"enabled": True, "text": "BRAND", "font_size": 30, "text_color": "#FFFF00",
+        # Cấu hình theo khung 1080p; video test 320x180 (tỷ lệ 1/6) -> chữ 20px, logo 40px.
+        "watermark": {"enabled": True, "text": "BRAND", "font_size": 120, "text_color": "#FFFF00",
                       "opacity": 100, "shadow_enabled": False, "motion": motion, "motion_seconds": 3},
-        "logo": {"enabled": True, "path": logo, "position": "top-left", "opacity": 100, "margin": 10},
+        "logo": {"enabled": True, "path": logo, "position": "top-left", "size": 240,
+                 "opacity": 100, "margin": 10},
     })
     overlay = image_overlay.save_video_branding((320, 180), branding, tmp_path / "branding.png")
     return str(bg), str(audio), overlay

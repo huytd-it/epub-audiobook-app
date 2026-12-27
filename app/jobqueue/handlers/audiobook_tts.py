@@ -130,6 +130,10 @@ def handle(ctx) -> dict:
             )
         except asyncio.CancelledError:
             raise
+        except audio_merge.AudioTooLongError as exc:
+            # Chạy lại vẫn dài y như vậy: dừng hẳn thay vì retry.
+            repository.mark_patch_failed(ctx.conn, patch_id, str(exc))
+            raise JobFatalError(str(exc)) from exc
         except JobFatalError:
             repository.mark_patch_failed(ctx.conn, patch_id, "không có nội dung đọc được")
             raise
@@ -145,8 +149,8 @@ def audio_seconds(audio_path: str | None) -> float | None:
     if not audio_path:
         return None
     try:
-        info = sf.info(audio_path)
-        return round(info.frames / info.samplerate, 1) if info.samplerate else None
+        info = audio_info(audio_path)
+        return round(info.duration, 1) if info.samplerate else None
     except (OSError, RuntimeError):
         return None
 
@@ -490,7 +494,8 @@ def synthesize_patch(
         sample_rate = rates.pop()
         frame_counts = [len(a) for a in wavs]
         chapters, _ = audio_merge.build_chapter_marks(plan, frame_counts, sample_rate, pauses)
-        audio_merge.atomic_write_wav(audio_path, lambda p: audio_merge.concat_chunks_to_wav(wavs, sample_rate, p, pause_ms=pauses))
+        audio_merge.atomic_write_wav(audio_path, lambda p: audio_merge.concat_chunks_to_wav(
+            wavs, sample_rate, p, pause_ms=pauses, max_seconds=audio_merge.YOUTUBE_MAX_SECONDS))
         _apply_effects(ctx.conn, with_effects, audio_path, plan)
         normalize_wav_in_place(audio_path)
         audio_merge.try_write_timeline(timeline_path, sample_rate, chapters, audio_info(audio_path).frames)
@@ -538,6 +543,18 @@ def synthesize_patch(
     # Cached chunks are real completed work too, including non-contiguous cache hits.
     ctx.progress(reused, total)
 
+    def ensure_fits_youtube() -> None:
+        """Dừng ngay khi phần đã có đủ dài để chắc chắn vượt giới hạn, khỏi tổng hợp
+        nốt. Chunk đã xong nằm trong kho theo chương nên patch chia nhỏ dùng lại được."""
+        if len(sample_rates) == 1:
+            rate = next(iter(sample_rates))
+            audio_merge.ensure_max_duration(
+                known_frames + audio_merge.pause_frame_count(pauses, rate),
+                rate, audio_merge.YOUTUBE_MAX_SECONDS)
+
+    known_frames = sum(frame_counts)
+    ensure_fits_youtube()
+
     def synthesize_and_save(task):
         index, item, cache, local, key, chunk_voice = task
         if ctx.should_cancel():
@@ -566,6 +583,14 @@ def synthesize_patch(
                 index, frames, rate = future.result()
                 completed[index] = (frames, rate)
                 ctx.progress(reused + len(completed), total)
+                known_frames += frames
+                sample_rates.add(rate)
+                try:
+                    ensure_fits_youtube()
+                except audio_merge.AudioTooLongError:
+                    for pending in futures:
+                        pending.cancel()
+                    raise
                 if ctx.should_cancel():
                     for pending in futures:
                         pending.cancel()
@@ -578,6 +603,9 @@ def synthesize_patch(
             # Previously this branch waited until all chunks had synthesized before
             # updating the queue progress, leaving the bar at 0% for long jobs.
             ctx.progress(reused + len(completed), total)
+            known_frames += frames
+            sample_rates.add(rate)
+            ensure_fits_youtube()
     contiguous = 0
     for index, ((item, (cache, local)), frames_rate) in enumerate(zip(zip(plan, targets), frame_counts)):
         if index in completed:
@@ -619,7 +647,8 @@ def merge_patch_audio(conn, plan: list[dict], chunk_paths: list[str], frame_coun
     cho ra cùng một kiểu audio."""
     audio_path_obj = Path(audio_path)
     chapters, _ = audio_merge.build_chapter_marks(plan, frame_counts, sample_rate, pauses)
-    audio_merge.atomic_write_wav(audio_path, lambda p: audio_merge.concat_wavs(chunk_paths, p, pause_ms=pauses))
+    audio_merge.atomic_write_wav(audio_path, lambda p: audio_merge.concat_wavs(
+        chunk_paths, p, pause_ms=pauses, max_seconds=audio_merge.YOUTUBE_MAX_SECONDS))
     _apply_effects(conn, with_effects, audio_path, plan)
     normalize_wav_in_place(audio_path)
     audio_merge.try_write_timeline(audio_path_obj.with_suffix(".timeline.json"), sample_rate, chapters,

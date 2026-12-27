@@ -1851,6 +1851,7 @@ def bulk_add_to_playlist(
             if existing is not None:
                 existing.add(video_id)
             _cache_add_video_to_playlists(conn, video_id, playlist_id)
+            _commit_if_real(conn)  # không giữ write lock qua lần gọi API kế tiếp
             _batch_add(result, video_id, "succeeded")
         except Exception as exc:
             _batch_add(result, video_id, "failed", str(exc)[:500])
@@ -1893,6 +1894,7 @@ def bulk_remove_from_playlist(
             # just won't reflect that removal until the next full sync.
             if playlist_id and video_ids:
                 _cache_remove_video_from_playlist(conn, key, playlist_id)
+                _commit_if_real(conn)
             _batch_add(result, key, "succeeded")
         except Exception as exc:
             _batch_add(result, key, "failed", str(exc)[:500])
@@ -1939,6 +1941,7 @@ def copy_playlist_items(
         try:
             _add_playlist_item(service, target_playlist_id, video_id)
             _cache_add_video_to_playlists(conn, video_id, target_playlist_id)
+            _commit_if_real(conn)
             _batch_add(result, video_id, "succeeded")
         except Exception as exc:
             _batch_add(result, video_id, "failed", str(exc)[:500])
@@ -1976,12 +1979,14 @@ def move_playlist_items(
         try:
             _add_playlist_item(service, target_playlist_id, video_id)
             _cache_add_video_to_playlists(conn, video_id, target_playlist_id)
+            _commit_if_real(conn)
         except Exception as exc:
             _batch_add(result, video_id, "failed", f"add failed; source retained: {str(exc)[:400]}")
             continue
         try:
             _delete_playlist_item(service, item["playlist_item_id"])
             _cache_remove_video_from_playlist(conn, video_id, source_playlist_id)
+            _commit_if_real(conn)
             _batch_add(result, video_id, "succeeded")
         except Exception as exc:
             _batch_add(result, video_id, "succeeded", f"added to target; source removal failed: {str(exc)[:300]}")
@@ -2674,6 +2679,7 @@ def delete_channel_videos(conn: sqlite3.Connection, video_ids: list[str]) -> dic
         try:
             _execute(service.videos().delete(id=video_id))
             conn.execute("DELETE FROM youtube_channel_videos WHERE video_id=?", (video_id,))
+            conn.commit()
             _batch_add(result, video_id, "succeeded")
         except Exception as exc:
             _batch_add(result, video_id, "failed", str(exc)[:500])
@@ -2725,6 +2731,7 @@ def bulk_update_channel_videos(conn: sqlite3.Connection, updates: list[dict]) ->
                 (snippet.get("title", ""), snippet.get("description", ""),
                  json.dumps(snippet.get("tags") or []), status.get("privacyStatus", "private"), video_id),
             )
+            conn.commit()
             _batch_add(result, video_id, "succeeded")
         except Exception as exc:
             _batch_add(result, video_id, "failed", str(exc)[:500])

@@ -841,16 +841,21 @@ def get_overlay_config(request: Request, book_id: int):
         "backgrounds": _list_backgrounds(),
         "background_path": book.background_image_path,
         "ai_background_style": config.get("ai_background_style"),
-        "placeholders": [
-            {"key": "book_title", "label": "Book Title"},
-            {"key": "patch_name", "label": "Patch Name"},
-            {"key": "patch_index", "label": "Patch Index"},
-            {"key": "episode", "label": "Episode"},
-            {"key": "chapter", "label": "Chapter Range"},
-            {"key": "chapter_start", "label": "Start Chapter"},
-            {"key": "chapter_end", "label": "End Chapter"},
-        ]
+        "placeholders": image_overlay.OVERLAY_PLACEHOLDERS,
     }
+
+
+def _saved_overlay_config(book) -> dict:
+    try:
+        saved = json.loads(book.overlay_config or "{}")
+    except ValueError:
+        return {}
+    return saved if isinstance(saved, dict) else {}
+
+
+def _thumbnail_settings(cfg: dict) -> dict:
+    """Phần cấu hình quyết định hình thumbnail của các tập (bỏ phần của bìa podcast)."""
+    return {key: value for key, value in cfg.items() if key not in ("podcast_cover", "ai_background_style")}
 
 
 @router.post("/books/{book_id}/overlay-config")
@@ -866,11 +871,14 @@ async def update_overlay_config(request: Request, book_id: int):
             raise HTTPException(status_code=404, detail="book not found")
 
         # Một form không nhắc gì tới podcast là form cũ, không phải lệnh tắt
-        # ảnh bìa — giữ nguyên thiết lập podcast đã lưu.
+        # ảnh bìa — giữ nguyên thiết lập podcast đã lưu. Tương tự với lớp phủ riêng.
+        saved_cover = image_overlay.parse_podcast_cover(
+            image_overlay.parse_overlay_config(book.overlay_config)
+        )
         if not any(str(key).startswith("podcast_") for key in values.keys()):
-            cfg["podcast_cover"] = image_overlay.parse_podcast_cover(
-                image_overlay.parse_overlay_config(book.overlay_config)
-            )
+            cfg["podcast_cover"] = saved_cover
+        elif "podcast_overlays_json" not in values and "overlays" in saved_cover:
+            cfg["podcast_cover"]["overlays"] = saved_cover["overlays"]
 
         # Save config and the image selected in the live preview. Previously the
         # preview background was sent only to overlay-preview, so pressing Save lost it.
@@ -885,9 +893,15 @@ async def update_overlay_config(request: Request, book_id: int):
              datetime.now(timezone.utc).isoformat(), book_id),
         )
 
+        # Chỉ sửa bìa podcast thì thumbnail các tập vẫn đúng, không phải vẽ lại.
+        thumbnail_changed = (
+            _thumbnail_settings(cfg) != _thumbnail_settings(_saved_overlay_config(book))
+            or (background_path and background_path != book.background_image_path)
+        )
+
         # Invalidate thumbnail pipeline
         patches = repository.list_patches(conn, book_id)
-        if patches:
+        if patches and thumbnail_changed:
             patch_ids = [p.id for p in patches]
             conn.execute(
                 f"UPDATE patch_pipeline SET thumbnail_status='pending' WHERE patch_id IN ({','.join(['?']*len(patch_ids))})",
@@ -901,7 +915,7 @@ async def update_overlay_config(request: Request, book_id: int):
                     path.unlink()
                 image_overlay.remove_stale_vault_thumbnails(book_id, patch.patch_index)
 
-        # Ảnh bìa podcast cắt ra từ chính thumbnail, nên cũng lỗi thời theo.
+        # Ảnh bìa podcast dùng cùng nền (và có thể cả chữ) nên cũng lỗi thời theo.
         cover = image_overlay.get_podcast_cover_path(book_id)
         if cover.exists():
             cover.unlink()
@@ -1011,23 +1025,17 @@ def overlay_preview(request: Request, book_id: int):
 
 @router.get("/books/{book_id}/podcast-cover-preview")
 def podcast_cover_preview(request: Request, book_id: int):
-    """The same artwork as the thumbnail, cropped 1:1 for YouTube Podcasts.
+    """The 1:1 cover for YouTube Podcasts, before saving.
 
     Takes the same live params as /overlay-preview plus podcast_focus_x,
-    podcast_focus_y and podcast_cover_size, so the studio can drag the crop
-    around before saving.
-
-    Branding is applied after the square crop when the podcast target is enabled.
+    podcast_focus_y, podcast_cover_size and podcast_overlays_json (the cover's
+    own text layers; absent or "null" crops the 16:9 thumbnail instead).
     """
     from io import BytesIO
     from app import image_overlay
     book, cfg, bg, preview_patch, branding = _overlay_preview_context(request, book_id)
-    img = image_overlay.compose_patch_overlay(book, preview_patch, cfg, str(bg))
     podcast = image_overlay.parse_podcast_cover(cfg)
-    cover = image_overlay.crop_square(img, podcast["focus_x"], podcast["focus_y"], podcast["size"])
-    # Apply branding after square crop for podcast target
-    if branding and branding.get("targets", {}).get("podcast", True):
-        cover = image_overlay.apply_branding(cover, branding, target="podcast")
+    cover = image_overlay.compose_podcast_cover(book, preview_patch, cfg, str(bg), branding)
     buf = BytesIO()
     cover.save(buf, "PNG", optimize=True)
     return Response(

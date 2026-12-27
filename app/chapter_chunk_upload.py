@@ -204,7 +204,10 @@ def assemble_patch_from_stores(
     audio_path = repository.get_patch_audio_path(patch.book_id, patch.patch_index)
     audio_path.parent.mkdir(parents=True, exist_ok=True)
     with_effects = bool(audio_config.get("with_effects"))
-    with db() if with_effects else nullcontext(None) as conn:
-        merge_patch_audio(conn, plan, [str(cache.path(local)) for cache, local in targets],
-                          frame_counts, sample_rates.pop(), pauses, str(audio_path), with_effects=with_effects)
+    try:
+        with db() if with_effects else nullcontext(None) as conn:
+            merge_patch_audio(conn, plan, [str(cache.path(local)) for cache, local in targets],
+                              frame_counts, sample_rates.pop(), pauses, str(audio_path), with_effects=with_effects)
+    except audio_merge.AudioTooLongError as exc:
+        raise ChapterChunkUploadError(str(exc)) from exc
     return str(audio_path), len(plan)

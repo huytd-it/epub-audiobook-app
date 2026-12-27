@@ -1,0 +1,138 @@
+[
+  {
+    "key": "S01", "name": "Huyết Thư", "tone": "Máu & mực trên nền trúc đêm",
+    "layers": [
+      {"text": "Tập {episode}", "position": "top", "alignment": "left", "font_path": "BeVietnamPro-Black.ttf", "font_size": 68, "text_color": "#FFF3E2", "text_transform": "uppercase", "margin": 60, "box": {"enabled": true, "color": "#B3261E", "opacity": 100, "padding_x": 36, "padding_y": 14, "radius": 6}},
+      {"text": "{book_title}", "position": "bottom", "alignment": "left", "font_path": "Merriweather-Black.ttf", "font_size": 118, "text_color": "#F6E9D2", "margin": 60, "offset_y": -86, "max_width": 82, "stroke_width": 10, "stroke_color": "#1F0B0B"},
+      {"text": "Chương {chapter}", "position": "bottom", "alignment": "left", "font_path": "BeVietnamPro-Bold.ttf", "font_size": 60, "text_color": "#FF9A86", "margin": 60, "stroke_width": 8, "stroke_color": "#1F0B0B"}
+    ]
+  },
+  {
+    "key": "S02", "name": "Đèn Sân Khấu", "tone": "Tiêu đề phim giữa vũ trụ",
+    "layers": [
+      {"text": "Tập {episode}", "position": "top", "alignment": "center", "font_path": "BeVietnamPro-Black.ttf", "font_size": 62, "text_color": "#1B1030", "text_transform": "uppercase", "margin": 54, "box": {"enabled": true, "color": "#FFD36B", "opacity": 100, "padding_x": 44, "padding_y": 12, "radius": 200}},
+      {"text": "{book_title}", "position": "bottom", "alignment": "center", "font_path": "Anton-Regular.ttf", "font_size": 164, "text_color": "#FFD36B", "text_transform": "uppercase", "margin": 54, "offset_y": -86, "stroke_width": 14, "stroke_color": "#2B1203"},
+      {"text": "Chương {chapter}", "position": "bottom", "alignment": "center", "font_path": "BeVietnamPro-Bold.ttf", "font_size": 58, "text_color": "#FFFFFF", "text_transform": "uppercase", "margin": 54, "stroke_width": 8, "stroke_color": "#2B1203"}
+    ]
+  },
+  {
+    "key": "S03", "name": "Sương Mai", "tone": "Thiệp mỏng cho truyện ngôn tình",
+    "layers": [
+      {"text": "Tập {episode}", "position": "top", "alignment": "center", "font_path": "Nunito-ExtraBold.ttf", "font_size": 60, "text_color": "#7A2E45", "margin": 54, "box": {"enabled": true, "color": "#FCE4E8", "opacity": 96, "padding_x": 48, "padding_y": 12, "radius": 200}},
+      {"text": "{book_title}", "position": "bottom", "alignment": "center", "font_path": "CormorantGaramond-Bold.ttf", "font_size": 142, "text_color": "#FFF9F2", "margin": 54, "offset_y": -86, "max_width": 88, "stroke_width": 8, "stroke_color": "#3B1838"},
+      {"text": "Chương {chapter}", "position": "bottom", "alignment": "center", "font_path": "Nunito-ExtraBold.ttf", "font_size": 60, "text_color": "#FCC4D2", "margin": 54, "stroke_width": 7, "stroke_color": "#3B1838"}
+    ]
+  },
+  {
+    "key": "S04", "name": "Neon Sài Gòn", "tone": "Bảng hiệu đêm mưa",
+    "layers": [
+      {"text": "Tập {episode}", "position": "top", "alignment": "left", "font_path": "ChakraPetch-Bold.ttf", "font_size": 66, "text_color": "#6FF5FF", "text_transform": "uppercase", "margin": 54, "box": {"enabled": true, "color": "#061426", "opacity": 92, "padding_x": 34, "padding_y": 12, "radius": 6, "border": {"width": 4, "color": "#6FF5FF"}}},
+      {"text": "{book_title}", "position": "bottom", "alignment": "left", "font_path": "SairaCondensed-ExtraBold.ttf", "font_size": 144, "text_color": "#FFFFFF", "text_transform": "uppercase", "margin": 54, "max_width": 80, "stroke_width": 12, "stroke_color": "#FF2D8D"},
+      {"text": "Chương {chapter}", "position": "top", "alignment": "right", "font_path": "ChakraPetch-Bold.ttf", "font_size": 58, "text_color": "#FFFFFF", "margin": 54, "box": {"enabled": true, "color": "#FF2D8D", "opacity": 96, "padding_x": 32, "padding_y": 16, "radius": 6}}
+    ]
+  },
+  {
+    "key": "S05", "name": "Kẹo Mút", "tone": "Bong bóng kẹo cho bé",
+    "layers": [
+      {"text": "Tập {episode}", "position": "top", "alignment": "left", "font_path": "Baloo2-ExtraBold.ttf", "font_size": 74, "text_color": "#12406B", "margin": 50, "box": {"enabled": true, "color": "#FFE066", "opacity": 100, "padding_x": 46, "padding_y": 8, "radius": 200}},
+      {"text": "{book_title}", "position": "bottom", "alignment": "left", "font_path": "Baloo2-ExtraBold.ttf", "font_size": 124, "text_color": "#12406B", "margin": 50, "max_width": 77, "box": {"enabled": true, "color": "#FFFFFF", "opacity": 96, "padding_x": 54, "padding_y": 18, "radius": 72, "border": {"width": 8, "color": "#8FD3FF"}}},
+      {"text": "Chương {chapter}", "position": "top", "alignment": "right", "font_path": "Baloo2-ExtraBold.ttf", "font_size": 62, "text_color": "#FFFFFF", "margin": 50, "box": {"enabled": true, "color": "#F2527D", "opacity": 100, "padding_x": 42, "padding_y": 14, "radius": 200}}
+    ]
+  },
+  {
+    "key": "S06", "name": "Nét Cọ", "tone": "Bút lông bay trên sơn thuỷ",
+    "layers": [
+      {"text": "Tập {episode}", "position": "top", "alignment": "right", "font_path": "BeVietnamPro-Bold.ttf", "font_size": 60, "text_color": "#2B170C", "margin": 60, "box": {"enabled": true, "color": "#FFE8B0", "opacity": 96, "padding_x": 42, "padding_y": 12, "radius": 200}},
+      {"text": "{book_title}", "position": "bottom", "alignment": "right", "font_path": "DancingScript-Bold.ttf", "font_size": 146, "text_color": "#FFF5DC", "margin": 60, "offset_y": -70, "max_width": 84, "stroke_width": 10, "stroke_color": "#3A1B0C"},
+      {"text": "Chương {chapter}", "position": "top", "alignment": "left", "font_path": "DancingScript-Bold.ttf", "font_size": 78, "text_color": "#FFE8B0", "margin": 60, "stroke_width": 9, "stroke_color": "#3A1B0C"}
+    ]
+  },
+  {
+    "key": "S07", "name": "Hắc Ám", "tone": "Lạnh sống lưng, đỏ như vết son",
+    "layers": [
+      {"text": "Tập {episode}", "position": "top", "alignment": "right", "font_path": "ChakraPetch-Bold.ttf", "font_size": 66, "text_color": "#F5EEE2", "text_transform": "uppercase", "margin": 54, "box": {"enabled": true, "color": "#0A0606", "opacity": 94, "padding_x": 34, "padding_y": 12, "radius": 0, "border": {"width": 4, "color": "#A3121C"}}},
+      {"text": "{book_title}", "position": "bottom", "alignment": "left", "font_path": "NotoSerif-Bold.ttf", "font_size": 110, "text_color": "#F4EFE6", "text_transform": "uppercase", "margin": 60, "offset_y": -90, "max_width": 88, "stroke_width": 9, "stroke_color": "#6B0A10"},
+      {"text": "Chương {chapter}", "position": "bottom", "alignment": "left", "font_path": "ChakraPetch-Bold.ttf", "font_size": 60, "text_color": "#FF6A6E", "margin": 60, "stroke_width": 8, "stroke_color": "#090505"}
+    ]
+  },
+  {
+    "key": "S08", "name": "Giấy Dó", "tone": "Mảnh giấy xếp lệch góc",
+    "layers": [
+      {"text": "Tập {episode}", "position": "top", "alignment": "left", "font_path": "BeVietnamPro-Black.ttf", "font_size": 66, "text_color": "#3A2412", "text_transform": "uppercase", "margin": 60, "box": {"enabled": true, "color": "#E3B04B", "opacity": 100, "padding_x": 36, "padding_y": 14, "radius": 0}},
+      {"text": "{book_title}", "position": "bottom", "alignment": "right", "font_path": "Alegreya-ExtraBold.ttf", "font_size": 120, "text_color": "#342214", "margin": 60, "offset_y": -70, "max_width": 74, "box": {"enabled": true, "color": "#F5E7CA", "opacity": 96, "padding_x": 56, "padding_y": 26, "radius": 6}},
+      {"text": "Chương {chapter}", "position": "top", "alignment": "left", "font_path": "BeVietnamPro-Bold.ttf", "font_size": 54, "text_color": "#3A2412", "margin": 60, "offset_y": 117, "box": {"enabled": true, "color": "#F5E7CA", "opacity": 96, "padding_x": 36, "padding_y": 10, "radius": 0}}
+    ]
+  },
+  {
+    "key": "S09", "name": "Bản Tin 21h", "tone": "Đỏ, đen, trắng — không bo góc",
+    "layers": [
+      {"text": "Tập {episode}", "position": "top", "alignment": "left", "font_path": "BeVietnamPro-Black.ttf", "font_size": 66, "text_color": "#FFFFFF", "text_transform": "uppercase", "margin": 54, "box": {"enabled": true, "color": "#D7263D", "opacity": 100, "padding_x": 34, "padding_y": 12, "radius": 0}},
+      {"text": "{book_title}", "position": "bottom", "alignment": "left", "font_path": "BarlowCondensed-ExtraBold.ttf", "font_size": 146, "text_color": "#FFFFFF", "text_transform": "uppercase", "margin": 54, "offset_y": -95, "max_width": 84, "box": {"enabled": true, "color": "#0B0F14", "opacity": 94, "padding_x": 44, "padding_y": 18, "radius": 0}},
+      {"text": "Chương {chapter}", "position": "bottom", "alignment": "left", "font_path": "BeVietnamPro-Bold.ttf", "font_size": 56, "text_color": "#FFFFFF", "text_transform": "uppercase", "margin": 54, "box": {"enabled": true, "color": "#D7263D", "opacity": 100, "padding_x": 44, "padding_y": 10, "radius": 0}}
+    ]
+  },
+  {
+    "key": "S10", "name": "Vườn Cổ Tích", "tone": "Truyện cổ tích trong rừng đèn",
+    "layers": [
+      {"text": "Tập {episode}", "position": "top", "alignment": "left", "font_path": "Comfortaa-Bold.ttf", "font_size": 60, "text_color": "#F8FFE9", "margin": 54, "box": {"enabled": true, "color": "#2C6B4F", "opacity": 98, "padding_x": 44, "padding_y": 16, "radius": 200}},
+      {"text": "{book_title}", "position": "bottom", "alignment": "center", "font_path": "Lobster-Regular.ttf", "font_size": 150, "text_color": "#FFF4D6", "margin": 54, "offset_y": -84, "max_width": 88, "stroke_width": 14, "stroke_color": "#143D2A"},
+      {"text": "Chương {chapter}", "position": "bottom", "alignment": "center", "font_path": "Comfortaa-Bold.ttf", "font_size": 58, "text_color": "#C9F2B8", "margin": 54, "stroke_width": 8, "stroke_color": "#143D2A"}
+    ]
+  },
+  {
+    "key": "S11", "name": "Gáy Sách", "tone": "Tựa đề nằm dọc như gáy sách cổ",
+    "layers": [
+      {"text": "Tập {episode}", "position": "bottom", "alignment": "left", "font_path": "BeVietnamPro-Black.ttf", "font_size": 68, "text_color": "#FFF4E0", "text_transform": "uppercase", "margin": 60, "offset_y": -93, "box": {"enabled": true, "color": "#A82A20", "opacity": 100, "padding_x": 38, "padding_y": 14, "radius": 0}},
+      {"text": "{book_title}", "position": "center", "alignment": "right", "font_path": "PlayfairDisplay-Black.ttf", "font_size": 86, "text_color": "#2B1D12", "text_transform": "uppercase", "margin": 60, "vertical": true, "max_height": 76, "box": {"enabled": true, "color": "#F4E8D0", "opacity": 97, "padding_x": 30, "padding_y": 48, "radius": 6, "inner": {"width": 3, "color": "#A8803C", "gap": 10}}},
+      {"text": "Chương {chapter}", "position": "bottom", "alignment": "left", "font_path": "BeVietnamPro-Bold.ttf", "font_size": 54, "text_color": "#2B1D12", "margin": 60, "box": {"enabled": true, "color": "#F4E8D0", "opacity": 97, "padding_x": 38, "padding_y": 10, "radius": 0}}
+    ]
+  },
+  {
+    "key": "S12", "name": "Dải Băng Đỏ", "tone": "Băng rôn đỏ chặt, chữ đen đậm",
+    "layers": [
+      {"text": "Tập {episode}", "position": "top", "alignment": "right", "font_path": "Montserrat-Black.ttf", "font_size": 64, "text_color": "#F7F0DC", "text_transform": "uppercase", "margin": 54, "box": {"enabled": true, "color": "#141414", "opacity": 98, "padding_x": 36, "padding_y": 14, "radius": 0}},
+      {"text": "{book_title}", "position": "bottom", "alignment": "left", "font_path": "BeVietnamPro-Black.ttf", "font_size": 110, "text_color": "#120D0B", "text_transform": "uppercase", "margin": 54, "max_width": 77, "box": {"enabled": true, "color": "#E63B2E", "opacity": 100, "padding_x": 46, "padding_y": 20, "radius": 0}},
+      {"text": "Chương {chapter}", "position": "top", "alignment": "right", "font_path": "Montserrat-Bold.ttf", "font_size": 54, "text_color": "#120D0B", "margin": 54, "offset_y": 112, "box": {"enabled": true, "color": "#F7F0DC", "opacity": 98, "padding_x": 36, "padding_y": 10, "radius": 0}}
+    ]
+  },
+  {
+    "key": "S13", "name": "Hoàng Hôn Lửa", "tone": "Dải lửa chuyển sắc đỏ → cam → vàng",
+    "layers": [
+      {"text": "Tập {episode}", "position": "top", "alignment": "center", "font_path": "Montserrat-Black.ttf", "font_size": 60, "text_color": "#FFD27A", "text_transform": "uppercase", "margin": 54, "box": {"enabled": true, "color": "#1A0E14", "opacity": 92, "padding_x": 44, "padding_y": 14, "radius": 200}},
+      {"text": "{book_title}", "position": "bottom", "alignment": "center", "font_path": "Montserrat-Black.ttf", "font_size": 104, "text_color": "#FFFFFF", "text_transform": "uppercase", "margin": 54, "offset_y": -92, "max_width": 88, "stroke_width": 6, "stroke_color": "#7C2D12", "box": {"enabled": true, "color": "#DC2626", "opacity": 100, "padding_x": 48, "padding_y": 22, "radius": 30, "gradient": {"stops": ["#DC2626", "#F97316", "#FACC15"]}}},
+      {"text": "Chương {chapter}", "position": "bottom", "alignment": "center", "font_path": "Montserrat-Bold.ttf", "font_size": 58, "text_color": "#FFE1A6", "margin": 54, "stroke_width": 8, "stroke_color": "#3B0F0A"}
+    ]
+  },
+  {
+    "key": "S14", "name": "Đêm Trăng", "tone": "Trăng vàng trên hồ tối, thơ và sâu",
+    "layers": [
+      {"text": "Tập {episode}", "position": "top", "alignment": "center", "font_path": "Montserrat-Bold.ttf", "font_size": 60, "text_color": "#0F1B3D", "margin": 54, "box": {"enabled": true, "color": "#F9E3A6", "opacity": 98, "padding_x": 44, "padding_y": 14, "radius": 200}},
+      {"text": "{book_title}", "position": "bottom", "alignment": "center", "font_path": "Lora-Bold.ttf", "font_size": 126, "text_color": "#FFF6E0", "margin": 54, "offset_y": -88, "max_width": 88, "stroke_width": 10, "stroke_color": "#1D2B52"},
+      {"text": "Chương {chapter}", "position": "bottom", "alignment": "center", "font_path": "Montserrat-Bold.ttf", "font_size": 56, "text_color": "#F9E3A6", "margin": 54, "stroke_width": 8, "stroke_color": "#0F1B3D"}
+    ]
+  },
+  {
+    "key": "S15", "name": "Khung Son", "tone": "Biển gỗ sơn son, viền vàng hai lớp",
+    "layers": [
+      {"text": "Tập {episode}", "position": "top", "alignment": "center", "font_path": "BeVietnamPro-Black.ttf", "font_size": 62, "text_color": "#F3D08A", "text_transform": "uppercase", "margin": 54, "box": {"enabled": true, "color": "#7A1414", "opacity": 98, "padding_x": 44, "padding_y": 14, "radius": 6, "border": {"width": 4, "color": "#D8A84E"}}},
+      {"text": "{book_title}", "position": "bottom", "alignment": "center", "font_path": "PlayfairDisplay-Black.ttf", "font_size": 108, "text_color": "#F3D08A", "text_transform": "uppercase", "margin": 44, "offset_y": -46, "max_width": 84, "box": {"enabled": true, "color": "#100B0A", "opacity": 92, "padding_x": 68, "padding_y": 52, "radius": 6, "border": {"width": 5, "color": "#D8A84E"}, "inner": {"width": 3, "color": "#D8A84E", "gap": 12}}},
+      {"text": "Chương {chapter}", "position": "bottom", "alignment": "center", "font_path": "BeVietnamPro-Bold.ttf", "font_size": 54, "text_color": "#F3D08A", "margin": 44, "box": {"enabled": true, "color": "#7A1414", "opacity": 100, "padding_x": 38, "padding_y": 10, "radius": 6, "border": {"width": 4, "color": "#D8A84E"}}}
+    ]
+  },
+  {
+    "key": "S16", "name": "Hào Quang", "tone": "Chữ vàng nóng rực giữa tinh vân",
+    "layers": [
+      {"text": "Tập {episode}", "position": "top", "alignment": "center", "font_path": "BeVietnamPro-Black.ttf", "font_size": 74, "text_color": "#FFE9C7", "text_transform": "uppercase", "margin": 54, "stroke_width": 5, "stroke_color": "#7A2A08", "glow": {"blur": 26, "color": "#FF8A3D", "color2": "#FF5A2A"}},
+      {"text": "{book_title}", "position": "center", "alignment": "center", "font_path": "BeVietnamPro-Black.ttf", "font_size": 120, "text_color": "#FFF7E6", "text_transform": "uppercase", "margin": 80, "max_width": 92, "stroke_width": 6, "stroke_color": "#E8641B", "glow": {"blur": 42, "color": "#FF8A3D", "color2": "#FF5A2A"}},
+      {"text": "Chương {chapter}", "position": "bottom", "alignment": "center", "font_path": "BeVietnamPro-Bold.ttf", "font_size": 62, "text_color": "#FFE9C7", "margin": 60, "stroke_width": 5, "stroke_color": "#7A2A08", "glow": {"blur": 22, "color": "#FF8A3D"}}
+    ]
+  },
+  {
+    "key": "S17", "name": "Sổ Tay", "tone": "Nét chữ học trò trên trang vở",
+    "layers": [
+      {"text": "Tập {episode}", "position": "bottom", "alignment": "left", "font_path": "Nunito-ExtraBold.ttf", "font_size": 66, "text_color": "#FFF9EC", "margin": 54, "offset_y": -116, "box": {"enabled": true, "color": "#E25C14", "opacity": 100, "padding_x": 40, "padding_y": 12, "radius": 18}},
+      {"text": "{book_title}", "position": "top", "alignment": "left", "font_path": "PatrickHand-Regular.ttf", "font_size": 136, "text_color": "#22324C", "margin": 54, "max_width": 74, "box": {"enabled": true, "color": "#FFFDF5", "opacity": 96, "padding_x": 50, "padding_y": 18, "radius": 14, "border": {"width": 5, "color": "#7FB2E5"}}},
+      {"text": "Chương {chapter}", "position": "bottom", "alignment": "left", "font_path": "PatrickHand-Regular.ttf", "font_size": 66, "text_color": "#22324C", "margin": 54, "box": {"enabled": true, "color": "#FFFDF5", "opacity": 96, "padding_x": 40, "padding_y": 4, "radius": 18}}
+    ]
+  }
+]

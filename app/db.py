@@ -714,6 +714,8 @@ def init_schema(conn: sqlite3.Connection) -> None:
     conn.executescript(_SCHEMA)
     from app.kaggle_packages import SCHEMA as kaggle_packages_schema
     conn.executescript(kaggle_packages_schema)
+    from app import overlay_templates
+    overlay_templates.init_schema(conn)
     _migrate(conn)
     from app.gameplay_repository import seed_catalog
     seed_catalog(conn)

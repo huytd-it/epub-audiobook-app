@@ -1,6 +1,15 @@
 import { Book, Chapter, DriveAccount, DriveTarget, KaggleAccount, Patch, PatchExport } from "@/api";
 
-export type PlannedPatch = {
+/** Thời lượng audio ước tính (theo số ký tự) của một patch sắp tạo, so với giới hạn YouTube. */
+export type PatchDurationEstimate = {
+  estimated_seconds?: number;
+  /** "over": vượt giới hạn; "near": sát giới hạn, có thể vượt. */
+  duration_warning?: "over" | "near" | null;
+  /** Số chương/patch nên dùng; null khi patch chỉ có một chương. */
+  suggested_patch_size?: number | null;
+};
+
+export type PlannedPatch = PatchDurationEstimate & {
   patch_index: number;
   chapter_start: number;
   chapter_end: number;
@@ -210,7 +219,7 @@ export type VideoConfig = {
   subtitle_background_padding: number;
   /** Tự động thêm text overlay tên giọng đọc + TTS model dưới mỗi khung hình video. */
   narrator_credit_enabled: boolean;
-  /** Thumbnail làm nền, ảnh/video nền đặt lên trên thành card nghiêng (ngẫu nhiên theo patch). */
+  /** Ảnh gốc (chưa vẽ chữ, logo) làm nền, ảnh/video nền đặt lên trên thành card nghiêng (ngẫu nhiên theo patch). */
   background_card_enabled?: boolean;
   /** Chiều rộng card tối thiểu / tối đa, % chiều rộng khung hình (30-100). */
   background_card_width_min?: number;
@@ -425,6 +434,20 @@ export type BrandingConfig = {
   targets: BrandingTargets;
 };
 
+export type OverlayGlow = {
+  blur: number;
+  color: string;
+  color2?: string;
+};
+
+export type OverlayBoxBorder = {
+  width: number;
+  color: string;
+};
+
+export type OverlayBoxGradient = {
+  stops: string[];
+};
 export type OverlayShadow = {
   enabled: boolean;
   color: string;
@@ -438,9 +461,15 @@ export type OverlayBox = {
   padding_x: number;
   padding_y: number;
   radius: number;
+  border?: OverlayBoxBorder;
+  inner?: OverlayBoxBorder & { gap: number };
+  gradient?: OverlayBoxGradient;
 };
 
 export type OverlayLayer = {
+  vertical?: boolean;
+  max_height?: number;
+  glow?: OverlayGlow;
   text: string;
   position: "top" | "center" | "bottom";
   alignment: "left" | "center" | "right";
@@ -460,6 +489,9 @@ export type OverlayLayer = {
 };
 
 export type OverlayConfig = {
+  vertical?: boolean;
+  max_height?: number;
+  glow?: OverlayGlow;
   text: string;
   position: "top" | "center" | "bottom";
   alignment: "left" | "center" | "right";
@@ -480,9 +512,11 @@ export type OverlayConfig = {
   podcast_cover: PodcastCover;
 };
 
-/** Khung cắt 1:1 dùng cho ảnh bìa podcast — cùng artwork với thumbnail. */
+/** Ảnh bìa podcast 1:1. */
 export type PodcastCover = {
   enabled: boolean;
+  /** Lớp phủ riêng của bìa; bỏ trống thì bìa cắt thẳng từ thumbnail 16:9 đã có chữ. */
+  overlays?: OverlayLayer[];
   /** Tâm khung cắt theo chiều ngang, 0–100 (%). */
   focus_x: number;
   /** Tâm khung cắt theo chiều dọc, 0–100 (%). */
@@ -680,14 +714,14 @@ export type ReimportPlan = {
 };
 
 export type ExtendPlan = {
-  patches: {
+  patches: (PatchDurationEstimate & {
     patch_index: number;
     chapter_start: number;
     chapter_end: number;
     name: string;
     chunk_count: number;
     replaces?: number[];
-  }[];
+  })[];
   uncovered_chapters: number;
 };
 

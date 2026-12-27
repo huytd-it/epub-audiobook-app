@@ -267,3 +267,271 @@ def test_push_description_skips_unpublished_patches(tmp_path, monkeypatch):
     body = client.post(f"/books/{book_id}/patches/youtube-description", json={"patch_ids": [patch_id]}).json()
 
     assert body["skipped"] == 1 and body["updated"] == 0
+
+
+# --- YouTube -> patch URL remap (BookDetail) -----------------------------------
+
+
+def _set_book_title(conn, book_id, title):
+    conn.execute("UPDATE book SET title=? WHERE id=?", (title, book_id))
+    conn.commit()
+
+
+def _add_patch(conn, book_id, index, chapter_start, chapter_end, name=None):
+    now = "2026-01-01T00:00:00"
+    cur = conn.execute(
+        "INSERT INTO patch (book_id, patch_index, chapter_start, chapter_end, chapter_no_start, "
+        "chapter_no_end, name, status, audio_path, created_at, updated_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, 'done', '/tmp/audio.wav', ?, ?)",
+        (book_id, index, chapter_start, chapter_end, chapter_start, chapter_end,
+         name or f"Chương {chapter_start}: Tập {index + 1}", now, now),
+    )
+    conn.commit()
+    return cur.lastrowid
+
+
+def _add_upload(conn, youtube_video_id, title, *, uploaded_at="2026-01-01T00:00:00",
+                metadata_snapshot=""):
+    now = "2026-01-01T00:00:00"
+    cur = conn.execute(
+        "INSERT INTO youtube_uploads (video_path, youtube_video_id, title, description, status, "
+        "thumbnail_status, playlist_status, uploaded_at, created_at, metadata_snapshot) "
+        "VALUES ('/tmp/up.mp4', ?, ?, '', 'done', 'done', 'done', ?, ?, ?)",
+        (youtube_video_id, title, uploaded_at, now, metadata_snapshot),
+    )
+    conn.commit()
+    return cur.lastrowid
+
+
+def test_youtube_remap_previews_then_applies_uploads(tmp_path):
+    conn, client = _client(tmp_path)
+    book_id, patch_one = _seed(conn)
+    _set_book_title(conn, book_id, "Sách Thử")
+    conn.execute(
+        "UPDATE patch SET name='Chương 1: Mở đầu', chapter_no_start=1, chapter_no_end=10 WHERE id=?",
+        (patch_one,),
+    )
+    conn.commit()
+    patch_two = _add_patch(conn, book_id, 1, 11, 20)
+    upload_one = _add_upload(
+        conn, "yt1", "Sách Thử - PHẦN 1 | tag", metadata_snapshot='{"title": "giữ nguyên"}')
+    upload_two = _add_upload(conn, "yt2", "Sách Thử - Tập 2 | tag")
+
+    preview = client.post(f"/books/{book_id}/patches/youtube-remap", json={"dry_run": True})
+    assert preview.status_code == 200
+    body = preview.json()
+    assert body["dry_run"] is True
+    assert body["counts"]["create"] == 2
+    assert body["counts"]["applied"] == 0
+    assert body["counts"]["matched"] == 2
+    assert body["counts"]["duplicate"] == 0 and body["counts"]["unresolved"] == 0
+    assert conn.execute("SELECT COUNT(*) FROM patch_pipeline").fetchone()[0] == 0
+    assert conn.execute(
+        "SELECT render_source_type FROM youtube_uploads WHERE id=?", (upload_one,)
+    ).fetchone()[0] == "external"
+
+    applied = client.post(f"/books/{book_id}/patches/youtube-remap", json={"dry_run": False})
+    assert applied.status_code == 200
+    result = applied.json()
+    assert result["counts"]["applied"] == 2 and result["counts"]["create"] == 2
+    rows = {
+        row["patch_id"]: row for row in conn.execute(
+            "SELECT patch_id, stage, thumbnail_status, video_status, upload_status, playlist_status, "
+            "youtube_upload_id, video_path, config_snapshot, media_snapshot FROM patch_pipeline"
+        )
+    }
+    assert set(rows) == {patch_one, patch_two}
+    for patch_id, upload_id in ((patch_one, upload_one), (patch_two, upload_two)):
+        row = rows[patch_id]
+        assert row["stage"] == "published"
+        assert (row["thumbnail_status"], row["video_status"], row["upload_status"], row["playlist_status"]) == (
+            "done", "done", "done", "done")
+        assert row["youtube_upload_id"] == upload_id
+        assert row["video_path"] == "/tmp/up.mp4"
+        assert json.loads(row["media_snapshot"])["patch_id"] == patch_id
+    assert json.loads(rows[patch_one]["config_snapshot"])["title"] == "giữ nguyên"
+    source = conn.execute(
+        "SELECT render_source_type, render_source_id FROM youtube_uploads WHERE id=?", (upload_one,)
+    ).fetchone()
+    assert tuple(source) == ("patch", patch_one)
+    assert conn.execute(
+        "SELECT metadata_snapshot FROM youtube_uploads WHERE id=?", (upload_one,)
+    ).fetchone()[0] == '{"title": "giữ nguyên"}'
+
+    again = client.post(f"/books/{book_id}/patches/youtube-remap", json={"dry_run": True}).json()
+    assert again["counts"]["create"] == 0 and again["counts"]["unchanged"] == 2
+
+
+def test_youtube_remap_creates_upload_from_legacy_video(tmp_path):
+    conn, client = _client(tmp_path)
+    book_id, patch_one = _seed(conn)
+    _set_book_title(conn, book_id, "Sách Thử")
+    conn.execute("UPDATE patch SET chapter_no_start=1, chapter_no_end=10 WHERE id=?", (patch_one,))
+    conn.commit()
+    patch_two = _add_patch(conn, book_id, 1, 11, 20)
+    now = "2026-01-01T00:00:00"
+    legacy_id = conn.execute(
+        "INSERT INTO videos (filename, original_name, title, description, tags, privacy, file_path, "
+        "file_size_bytes, upload_status, youtube_video_id, created_at, updated_at) "
+        "VALUES ('legacy.mp4', 'legacy.mp4', ?, 'Mô tả cũ', 'Tag A, Tag B', 'unlisted', "
+        "'/tmp/legacy.mp4', 10, 'uploaded', 'legacy-yt', ?, ?)",
+        ("Sách Thử - Chương 2-5", now, now),
+    ).lastrowid
+    linked_id = conn.execute(
+        "INSERT INTO videos (filename, original_name, title, description, file_path, file_size_bytes, "
+        "youtube_video_id, patch_id, book_id, created_at, updated_at) "
+        "VALUES ('linked.mp4', 'linked.mp4', 'Không giống tên sách', '', '/tmp/linked.mp4', 10, "
+        "'linked-yt', ?, ?, ?, ?)",
+        (patch_two, book_id, now, now),
+    ).lastrowid
+    conn.commit()
+
+    preview = client.post(f"/books/{book_id}/patches/youtube-remap", json={"dry_run": True}).json()
+    assert preview["counts"]["create"] == 2
+    assert conn.execute("SELECT COUNT(*) FROM youtube_uploads").fetchone()[0] == 0
+    by_patch = {item["patch_id"]: item for item in preview["items"]}
+    assert by_patch[patch_one]["will_create_upload"] is True
+    assert by_patch[patch_one]["match"] == "chapter"
+    assert by_patch[patch_two]["match"] == "legacy_link"
+
+    applied = client.post(f"/books/{book_id}/patches/youtube-remap", json={"dry_run": False}).json()
+    assert applied["counts"]["applied"] == 2
+    uploads = {row["id"]: row for row in conn.execute("SELECT * FROM youtube_uploads")}
+    assert len(uploads) == 2
+    created = uploads[conn.execute(
+        "SELECT youtube_upload_id FROM patch_pipeline WHERE patch_id=?", (patch_one,)
+    ).fetchone()[0]]
+    assert created["youtube_video_id"] == "legacy-yt"
+    assert created["status"] == "done"
+    assert created["thumbnail_status"] == "done" and created["playlist_status"] == "done"
+    assert created["validation_status"] == "valid"
+    assert created["render_source_type"] == "patch" and created["render_source_id"] == patch_one
+    assert created["video_id"] == legacy_id
+    assert created["privacy_status"] == "unlisted"
+    assert json.loads(created["tags"]) == ["Tag A", "Tag B"]
+    assert created["title"] == "Sách Thử - Chương 2-5"
+    snapshot = json.loads(created["metadata_snapshot"])
+    assert snapshot["title"] == "Sách Thử - Chương 2-5"
+    assert snapshot["tags"] == ["Tag A", "Tag B"]
+    linked = uploads[conn.execute(
+        "SELECT youtube_upload_id FROM patch_pipeline WHERE patch_id=?", (patch_two,)
+    ).fetchone()[0]]
+    assert linked["youtube_video_id"] == "linked-yt" and linked["video_id"] == linked_id
+    assert conn.execute(
+        "SELECT video_path FROM patch_pipeline WHERE patch_id=?", (patch_two,)
+    ).fetchone()[0] == "/tmp/linked.mp4"
+
+
+def test_youtube_remap_keeps_published_skips_active_and_reports_conflicts(tmp_path):
+    conn, client = _client(tmp_path)
+    book_id, patch_published = _seed(conn)
+    _set_book_title(conn, book_id, "Sách Thử")
+    conn.execute("UPDATE patch SET chapter_no_start=1, chapter_no_end=10 WHERE id=?", (patch_published,))
+    conn.commit()
+    patch_active = _add_patch(conn, book_id, 1, 11, 20)
+    patch_duplicate = _add_patch(conn, book_id, 2, 21, 30)
+    now = "2026-01-01T00:00:00"
+
+    published_up = _add_upload(conn, "yt1", "Sách Thử - PHẦN 1")
+    conn.execute(
+        "INSERT INTO patch_pipeline (patch_id, stage, thumbnail_status, video_status, upload_status, "
+        "playlist_status, youtube_upload_id, video_path, config_snapshot, media_snapshot, created_at, updated_at) "
+        "VALUES (?, 'published', 'done', 'done', 'done', 'done', ?, '/tmp/up.mp4', '{}', '{}', ?, ?)",
+        (patch_published, published_up, now, now),
+    )
+    active_up = _add_upload(conn, "yt2", "Sách Thử - PHẦN 2")
+    conn.execute(
+        "INSERT INTO patch_pipeline (patch_id, stage, thumbnail_status, video_status, upload_status, "
+        "playlist_status, youtube_upload_id, config_snapshot, media_snapshot, created_at, updated_at) "
+        "VALUES (?, 'upload', 'done', 'done', 'uploading', 'pending', ?, '{}', '{}', ?, ?)",
+        (patch_active, active_up, now, now),
+    )
+    old_dup = _add_upload(conn, "yt3-old", "Sách Thử - PHẦN 3", uploaded_at="2026-01-01T00:00:00")
+    new_dup = _add_upload(conn, "yt3-new", "Sách Thử - PHẦN 3", uploaded_at="2026-02-01T00:00:00")
+    _add_upload(conn, "yt-random", "Sách Thử - video linh tinh")
+    conn.commit()
+
+    preview = client.post(f"/books/{book_id}/patches/youtube-remap", json={"dry_run": True}).json()
+    counts = preview["counts"]
+    assert (counts["create"], counts["update"], counts["unchanged"], counts["skip"]) == (1, 0, 1, 1)
+    assert counts["duplicate"] == 1 and counts["unresolved"] == 1
+    items = {item["patch_id"]: item for item in preview["items"]}
+    assert items[patch_published]["status"] == "unchanged"
+    assert items[patch_active]["status"] == "skip"
+    assert items[patch_active]["reason"] == "pipeline_active"
+    assert items[patch_duplicate]["status"] == "create"
+    assert items[patch_duplicate]["youtube_video_id"] == "yt3-new"
+    assert preview["duplicates"][0]["youtube_video_id"] == "yt3-old"
+    assert preview["duplicates"][0]["kept_youtube_video_id"] == "yt3-new"
+    assert preview["unresolved"][0]["reason"] == "no_episode_or_chapter"
+
+    applied = client.post(f"/books/{book_id}/patches/youtube-remap", json={"dry_run": False}).json()
+    assert applied["counts"]["applied"] == 1
+    published = conn.execute(
+        "SELECT stage, youtube_upload_id FROM patch_pipeline WHERE patch_id=?", (patch_published,)
+    ).fetchone()
+    assert tuple(published) == ("published", published_up)
+    active = conn.execute(
+        "SELECT stage, upload_status, youtube_upload_id FROM patch_pipeline WHERE patch_id=?", (patch_active,)
+    ).fetchone()
+    assert tuple(active) == ("upload", "uploading", active_up)
+    duplicate = conn.execute(
+        "SELECT stage, youtube_upload_id FROM patch_pipeline WHERE patch_id=?", (patch_duplicate,)
+    ).fetchone()
+    assert tuple(duplicate) == ("published", new_dup)
+    assert conn.execute(
+        "SELECT youtube_upload_id FROM patch_pipeline WHERE youtube_upload_id=?", (old_dup,)
+    ).fetchone() is None
+
+
+def test_youtube_remap_unknown_book_returns_404(tmp_path):
+    _, client = _client(tmp_path)
+    response = client.post("/books/999999/patches/youtube-remap", json={"dry_run": True})
+    assert response.status_code == 404
+
+
+def test_youtube_remap_backfills_rendered_thumbnail_for_vault_push(tmp_path, monkeypatch):
+    from pathlib import Path
+    from app import image_overlay
+
+    monkeypatch.setattr(settings, "data_root", str(tmp_path))
+    conn, client = _client(tmp_path)
+    book_id, _ = _seed(conn)
+    _set_book_title(conn, book_id, "Sách Thử")
+    patch_existing = _add_patch(conn, book_id, 1, 11, 20)
+    patch_new = _add_patch(conn, book_id, 2, 21, 30)
+    for patch_id, index in ((patch_existing, 1), (patch_new, 2)):
+        source = tmp_path / f"vault_src_{patch_id}.jpg"
+        source.write_bytes(b"src")
+        conn.execute("UPDATE patch SET thumbnail_image_path=? WHERE id=?", (str(source), patch_id))
+        vault_path = image_overlay.get_patch_vault_thumbnail_path(book_id, index, source)
+        vault_path.parent.mkdir(parents=True, exist_ok=True)
+        vault_path.write_bytes(b"thumb")
+    upload_existing = _add_upload(conn, "yt2", "Sách Thử - PHẦN 2")
+    _add_upload(conn, "yt3", "Sách Thử - PHẦN 3")
+    now = "2026-01-01T00:00:00"
+    conn.execute(
+        "INSERT INTO patch_pipeline (patch_id, stage, thumbnail_status, video_status, upload_status, "
+        "playlist_status, youtube_upload_id, video_path, thumbnail_path, config_snapshot, media_snapshot, "
+        "created_at, updated_at) VALUES (?, 'published', 'done', 'done', 'done', 'done', ?, "
+        "'/tmp/up.mp4', NULL, '{}', '{}', ?, ?)",
+        (patch_existing, upload_existing, now, now),
+    )
+    conn.commit()
+
+    preview = client.post(f"/books/{book_id}/patches/youtube-remap", json={"dry_run": True}).json()
+    assert {item["patch_id"]: item["status"] for item in preview["items"]} == {
+        patch_existing: "unchanged", patch_new: "create"}
+
+    applied = client.post(f"/books/{book_id}/patches/youtube-remap", json={"dry_run": False}).json()
+    assert applied["counts"]["unchanged"] == 1 and applied["counts"]["create"] == 1
+    paths = {row["patch_id"]: row["thumbnail_path"] for row in conn.execute(
+        "SELECT patch_id, thumbnail_path FROM patch_pipeline WHERE patch_id IN (?, ?)",
+        (patch_existing, patch_new),
+    )}
+    assert all(paths[patch_id] and Path(paths[patch_id]).is_file()
+               for patch_id in (patch_existing, patch_new))
+    overview = client.get(f"/books/{book_id}/vault-thumbs").json()
+    by_id = {row["id"]: row for row in overview["patches"]}
+    assert by_id[patch_existing]["uploaded"] is True and by_id[patch_existing]["needs_push"] is True
+    assert by_id[patch_new]["uploaded"] is True and by_id[patch_new]["needs_push"] is True

@@ -8,7 +8,7 @@ import { BackgroundFolder, VideoConfig } from "./types";
 import { Field, checkboxClass, selectClass } from "./parts";
 
 type BackgroundSelection = Pick<VideoConfig, "backgrounds" | "background_folders" | "background_mode">;
-type LibraryFile = { name: string; path: string; size: number; is_video: boolean };
+type LibraryFile = { name: string; path: string; size: number; modified?: number; is_video: boolean };
 type LibraryPage = { items: LibraryFile[]; total: number; root_count: number; folders: BackgroundFolder[] };
 
 /** Tên đặc biệt trong background_folders: các file nằm ngay ở gốc thư viện. */
@@ -156,8 +156,8 @@ function BackgroundLibraryDialog({
   const pageCount = Math.max(1, Math.ceil((data?.total ?? 0) / PAGE_SIZE));
   const wholeFolder = selectedFolders.includes(folder || ROOT_FOLDER);
   const pageSelected = items.length > 0 && items.every((item) => selectedPaths.has(item.path));
-  const fileUrl = (name: string) =>
-    `/photos/file/${encodeURIComponent(name)}${folder ? `?folder=${encodeURIComponent(folder)}` : ""}`;
+  const fileUrl = (item: LibraryFile) =>
+    `/photos/file/${encodeURIComponent(item.name)}?${new URLSearchParams({ folder, v: String(item.modified ?? "") })}`;
 
   const openFolder = (name: string) => {
     setFolder(name);
@@ -295,9 +295,9 @@ function BackgroundLibraryDialog({
                       >
                         <div className="relative aspect-video bg-zinc-950">
                           {item.is_video ? (
-                            <video src={fileUrl(item.name)} className="h-full w-full object-cover" muted preload="metadata" />
+                            <video src={fileUrl(item)} className="h-full w-full object-cover" muted preload="metadata" />
                           ) : (
-                            <img src={fileUrl(item.name)} alt="" className="h-full w-full object-cover" loading="lazy" />
+                            <img src={fileUrl(item)} alt="" className="h-full w-full object-cover" loading="lazy" />
                           )}
                           {item.is_video && (
                             <span className="absolute bottom-1 left-1 rounded bg-black/70 p-1 text-white">

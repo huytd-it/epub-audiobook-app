@@ -35,10 +35,9 @@ def _duration(path: str | None) -> float:
     if not path or not Path(path).is_file():
         return 0.0
     try:
-        import soundfile as sf
+        from app.audio_info import audio_duration
 
-        info = sf.info(str(path))
-        return float(info.frames) / float(info.samplerate or 1)
+        return audio_duration(path)
     except (OSError, ValueError, RuntimeError):
         logger.warning("không đọc được độ dài audio %s", path, exc_info=True)
         return 0.0

@@ -44,7 +44,7 @@ import {
 import { SectionHead, Field, checkboxClass, fieldClass, selectClass } from "./parts";
 import { patchMediaDir } from "./paths";
 import { PatchIssuesDialog } from "./PatchIssuesDialog";
-import { PatchThumbnail, PatchThumbnailDialog, useThumbnailVersions } from "./PatchThumbnail";
+import { PatchThumbnail, PatchThumbnailDialog } from "./PatchThumbnail";
 
 type StatusFilter = "all" | "unqueued" | "processing" | "done" | "failed";
 type PresenceFilter = "all" | "yes" | "no";
@@ -107,7 +107,6 @@ type RowProps = {
   onRetryPublish: (patch: Patch) => void;
   onRepublish: (patch: Patch) => void;
   onPreviewThumbnail: (patch: Patch) => void;
-  thumbnailVersion?: number;
 };
 
 /** Memo hoá theo từng dòng: nhịp polling chỉ vẽ lại patch thực sự đổi. */
@@ -129,7 +128,6 @@ const PatchRow = React.memo(function PatchRow({
   onRetryPublish,
   onRepublish,
   onPreviewThumbnail,
-  thumbnailVersion,
 }: RowProps) {
   const percent = patch.chunk_count ? (patch.next_chunk_index * 100) / patch.chunk_count : 0;
   const rangeBad = rangeReport && rangeReport.severity !== "ok";
@@ -191,7 +189,7 @@ const PatchRow = React.memo(function PatchRow({
           label={patchLabel}
           hasPatchImage={Boolean(patch.image_path)}
           thumbnailReady={pipeline?.thumbnail_status === "done"}
-          version={thumbnailVersion}
+          contentVersion={patch.thumbnail_version}
           onPreview={() => onPreviewThumbnail(patch)}
         />
       </TableCell>
@@ -593,7 +591,6 @@ export function PatchesPanel({
 
   const [thumbnailPatch, setThumbnailPatch] = useState<Patch>();
   const [thumbnailOpen, setThumbnailOpen] = useState(false);
-  const { versions: thumbnailVersions, bump: bumpThumbnail } = useThumbnailVersions();
   const openThumbnail = useCallback((patch: Patch) => {
     setThumbnailPatch(patch);
     setThumbnailOpen(true);
@@ -915,7 +912,6 @@ export function PatchesPanel({
                     onRetryPublish={retryPublish}
                     onRepublish={(patch) => setRepublishPatch(patch)}
                     onPreviewThumbnail={openThumbnail}
-                    thumbnailVersion={thumbnailVersions[patch.id]}
                   />
                 ))}
               </TableBody>
@@ -947,7 +943,6 @@ export function PatchesPanel({
         open={thumbnailOpen}
         onOpenChange={setThumbnailOpen}
         onMessage={onMessage}
-        onRegenerated={bumpThumbnail}
       />
 
       <Dialog open={mediaOpen} onOpenChange={setMediaOpen}>

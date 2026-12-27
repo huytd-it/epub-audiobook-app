@@ -144,6 +144,10 @@ function Breadcrumbs({
 
 // -------------------------------------------------------- Preview -- //
 
+/** Dấu ngày sửa trong URL để file bị ghi đè không hiện lại ảnh cũ. */
+const previewUrl = (base: string, entry: MediaEntry) =>
+  `${base}?path=${encodeURIComponent(entry.path)}&v=${entry.modified}`;
+
 function PreviewPane({
   entry,
   previewBase,
@@ -151,7 +155,7 @@ function PreviewPane({
   entry: MediaEntry;
   previewBase: string;
 }) {
-  const url = `${previewBase}?path=${encodeURIComponent(entry.path)}`;
+  const url = previewUrl(previewBase, entry);
 
   if (entry.kind === "image") {
     return (
@@ -197,7 +201,7 @@ function PreviewPane({
 
 function GridThumb({ entry, previewBase }: { entry: MediaEntry; previewBase: string }) {
   if (!isImageEntry(entry)) return null;
-  const url = `${previewBase}?path=${encodeURIComponent(entry.path)}`;
+  const url = previewUrl(previewBase, entry);
   return (
     <img
       src={url}

@@ -1156,8 +1156,8 @@ def _probe_duration(path: str) -> float:
     return max(0.01, float(result.stdout.strip()))
 
 
-# --- thumbnail-backed "card" backgrounds ---------------------------------------
-# The patch thumbnail fills the frame as a still backdrop and every background
+# --- "card" backgrounds over clean artwork --------------------------------------
+# The clean source artwork (no text, logo or frame) fills the frame as a still backdrop and every background
 # (still or clip) sits on top of it as a slightly tilted, slightly smaller card
 # with a thin border and a soft drop shadow. The tilt, width and nudge are drawn
 # once per patch from a seeded RNG: every background of one video shares the
@@ -1188,7 +1188,7 @@ def card_layout(seed: str, width_range: tuple[float, float] | None = None) -> di
 
 def _card_piece_graph(width: int, height: int, fps: int, length: float, layout: dict,
                       *, ken_burns: bool = False) -> str:
-    """filter_complex for one piece: input 0 = thumbnail, input 1 = background.
+    """filter_complex for one piece: input 0 = backdrop, input 1 = background.
 
     Output label is [vout], already yuv420p limited range. The shadow is built
     from a single solid frame and looped, so its blur is paid once per piece
@@ -1242,7 +1242,7 @@ def generate_background_sequence(
 ) -> None:
     """Render rotating silent backgrounds, then mux narration/music once.
 
-    base_image: when given (the patch thumbnail), it becomes the still backdrop
+    base_image: when given (the clean source artwork), it becomes the still backdrop
     of every piece and each background is laid over it as a tilted card - see
     _card_piece_graph. The card geometry comes from card_layout(seed), so it
     stays fixed for the whole video. card_width_range is its (min, max) width in
@@ -1254,7 +1254,7 @@ def generate_background_sequence(
     music_path, loop_music = _prepare_music_bed(audio_path, music_path, out_path, music_mix)
     valid = [p for p in backgrounds if Path(p).is_file()]
     if base_image and not Path(base_image).is_file():
-        logger.warning("thumbnail backdrop missing, rendering full-frame backgrounds: %s", base_image)
+        logger.warning("card backdrop missing, rendering full-frame backgrounds: %s", base_image)
         base_image = None
     layout = card_layout(seed, card_width_range) if base_image else None
     plan = plan_background_segments(
@@ -1580,11 +1580,9 @@ def generate_full_video(
             shared = media_library.expand_backgrounds(video_config)
             card: dict = {}
             if (video_config or {}).get("background_card_enabled"):
-                thumbnail = image_overlay.ensure_patch_overlay(
-                    book, patch, font_path,
-                    extra_overlays=image_overlay.narrator_credit_overlays(book, video_config, patch))
-                if thumbnail:
-                    card = {"base_image": thumbnail, "card_width_range": (
+                backdrop = image_overlay.card_backdrop(book, patch, video_config)
+                if backdrop:
+                    card = {"base_image": backdrop, "card_width_range": (
                         float(video_config.get("background_card_width_min") or CARD_WIDTH_RANGE[0]),
                         float(video_config.get("background_card_width_max") or CARD_WIDTH_RANGE[1]))}
             raw_for_greeting = resolve_configured_patch_image(patch, video_config, resolve_patch_image(patch, book, default_image) or default_image)
@@ -1627,7 +1625,7 @@ def generate_full_video(
                 continue
 
             if is_video_background(raw_bg) and card:
-                # A lone video background still becomes a card over the thumbnail.
+                # A lone video background still becomes a card over the clean artwork.
                 generate_background_sequence(
                     [raw_bg], patch.audio_path, seg_path, resolution=resolution, fps=fps,
                     image_duration=float((video_config or {}).get("image_duration_seconds", 15)),

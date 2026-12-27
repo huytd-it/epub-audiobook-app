@@ -14,14 +14,15 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 
 from app import mediavault, repository, vault_thumbs
 from app.deps import locked_conn
-from app.image_overlay import ensure_patch_thumbnail, vault_thumbnail_source
+from app.http_cache import revalidated_file
+from app.image_overlay import ensure_patch_thumbnail, thumbnail_version, vault_thumbnail_source
 from app.jobqueue import store
+from app.production_defaults import get_effective_branding_config
 from app.routes.patches import _off_lock
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
 
-MAX_VIDEOS = 200
 # Video có cạnh ngắn dưới mức này cho thumbnail 16:9 bị mờ.
 LOW_RES_HEIGHT = 720
 
@@ -124,6 +125,7 @@ def _overview(conn, book_id: int) -> dict:
     if book is None:
         raise HTTPException(404, "book not found")
     patches = repository.list_patches(conn, book_id)
+    branding = get_effective_branding_config(conn, book)
     uploaded = vault_thumbs.uploaded_patches(conn, [p.id for p in patches])
     pool = {row["patch_id"]: dict(row) for row in conn.execute(
         "SELECT * FROM thumb_pool_image WHERE book_id=? AND patch_id IS NOT NULL", (book_id,))}
@@ -153,7 +155,7 @@ def _overview(conn, book_id: int) -> dict:
             "uploaded": patch.id in uploaded,
             "rendered": pipeline.get("video_status") == "done",
             "needs_push": patch.id in uploaded and vault_thumbs.needs_push(patch, pipeline.get("thumbnail_path")),
-            "version": patch.updated_at,
+            "version": thumbnail_version(book, patch, branding),
         })
     job = conn.execute(
         """SELECT id, status, phase, progress_current, progress_total, error_message, result_json
@@ -210,7 +212,6 @@ def vault_pool_image(request: Request, book_id: int, image_id: int):
 def patch_thumbnail(request: Request, book_id: int, patch_id: int):
     """Thumbnail YouTube thật của tập (ảnh Vault nếu có, nếu không là overlay chung)."""
     from app.config import settings
-    from app.production_defaults import get_effective_branding_config
 
     with locked_conn(request) as conn:
         patch = repository.get_patch(conn, patch_id)
@@ -221,7 +222,18 @@ def patch_thumbnail(request: Request, book_id: int, patch_id: int):
     path = ensure_patch_thumbnail(book, patch, settings.default_font_path or None, branding=branding)
     if not path or not Path(path).is_file():
         raise HTTPException(404, "Chưa có ảnh nền để tạo thumbnail")
-    return FileResponse(path, media_type="image/png", headers={"Cache-Control": "no-cache"})
+    return revalidated_file(request, path, "image/png")
+
+
+@router.get("/books/{book_id}/patches/{patch_id}/vault-candidates")
+def vault_candidates(request: Request, book_id: int, patch_id: int, limit: int = 48):
+    """Danh sách ứng viên cho modal chọn khung của một tập."""
+    with locked_conn(request) as conn:
+        patch = repository.get_patch(conn, patch_id)
+        if patch is None or patch.book_id != book_id:
+            raise HTTPException(404, "patch not found")
+        items = vault_thumbs.candidate_images(conn, book_id, patch, limit=limit)
+    return {"items": items, "total": len(items)}
 
 
 # ------------------------------------------------------------------ tạo ảnh
@@ -238,12 +250,17 @@ async def vault_generate(request: Request, book_id: int):
     if not isinstance(body, dict):
         body = {}
     raw_ids = body.get("asset_ids") or []
-    asset_ids = list(dict.fromkeys(int(a) for a in raw_ids if str(a).isdigit()))[:MAX_VIDEOS]
+    asset_ids = list(dict.fromkeys(int(a) for a in raw_ids if str(a).isdigit()))
     if not asset_ids:
         raise HTTPException(400, "Chưa chọn video nào trong Vault")
     only_missing = body.get("only_missing", True) is not False
     include_uploaded = body.get("include_uploaded", True) is not False
     push_youtube = body.get("push_youtube", True) is not False
+    try:
+        multiplier = int(body.get("multiplier") or 1)
+    except (TypeError, ValueError):
+        multiplier = 1
+    multiplier = max(1, multiplier)
 
     def describe() -> list[dict]:
         sources: dict[int, dict] = {}
@@ -280,7 +297,7 @@ async def vault_generate(request: Request, book_id: int):
             raise HTTPException(400, "Không còn tập nào cần ảnh (tập 1 luôn giữ thumbnail chính)")
         free = conn.execute("SELECT COUNT(*) FROM thumb_pool_image WHERE book_id=? AND patch_id IS NULL",
                             (book_id,)).fetchone()[0]
-        frame_count = vault_thumbs.frames_per_video(max(len(targets) - free // 2, 1), len(sources))
+        frame_count = vault_thumbs.frames_per_video(max(len(targets) - free // 2, 1), len(sources), multiplier)
         run_id, run_dir = vault_thumbs.new_run_dir(book_id)
         payload = {
             "book_id": book_id, "run_id": run_id, "run_dir": str(run_dir),
@@ -297,6 +314,7 @@ async def vault_generate(request: Request, book_id: int):
     return JSONResponse({
         "ok": True, "job_id": job_id, "targets": len(targets), "videos": len(sources),
         "frames_per_video": frame_count, "run_id": run_id, "uploaded_targets": uploaded,
+        "multiplier": multiplier, "candidate_multiplier": multiplier,
     })
 
 

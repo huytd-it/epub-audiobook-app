@@ -131,7 +131,6 @@ def assemble_patch_from_chunks(
     (and the effects mix), so a route can pass its locked_conn and keep the heavy
     file I/O off the shared connection. Returns the patch audio path; the caller
     marks the patch done and runs its automation."""
-    from app.jobqueue.handlers.audiobook_tts import merge_patch_audio
     from app.production_defaults import get_effective_audio_config
 
     manifest = source.manifest
@@ -219,9 +218,19 @@ def assemble_patch_from_chunks(
     audio_path.parent.mkdir(parents=True, exist_ok=True)
     chunk_paths = [str(cache.path(local)) for cache, local in targets]
     with db() if with_effects else nullcontext(None) as conn:
-        merge_patch_audio(conn, plan, chunk_paths, frame_counts, sample_rates.pop(), pauses,
-                          str(audio_path), with_effects=with_effects)
+        _merge(conn, plan, chunk_paths, frame_counts, sample_rates.pop(), pauses,
+               str(audio_path), with_effects=with_effects)
     return str(audio_path)
+
+
+def _merge(*args, **kwargs) -> None:
+    """merge_patch_audio, với patch quá dài báo thành lỗi import (không retry được)."""
+    from app.jobqueue.handlers.audiobook_tts import merge_patch_audio
+
+    try:
+        merge_patch_audio(*args, **kwargs)
+    except audio_merge.AudioTooLongError as exc:
+        raise ChunkImportError(str(exc)) from exc
 
 
 def _manifest_plan(manifest: dict) -> list[dict] | None:
@@ -252,8 +261,6 @@ def _assemble_from_manifest_plan(db, patch, source: PatchChunkSource, plan: list
     Their text is not this book's chapter text, so they stay out of the chapter
     chunk stores (which would otherwise serve them as audio for the current text);
     leveled copies live in a scratch folder only for the merge."""
-    from app.jobqueue.handlers.audiobook_tts import merge_patch_audio
-
     paths = [source.output_dir / f"chunk_{index:03d}.wav" for index in range(len(plan))]
     missing = [path.name for path in paths if not path.is_file()]
     if missing:
@@ -287,8 +294,8 @@ def _assemble_from_manifest_plan(db, patch, source: PatchChunkSource, plan: list
         pauses = audio_merge.build_pause_plan(
             plan, audio_config["chunk_pause_ms"], audio_config["chapter_pause_ms"])
         with db() if with_effects else nullcontext(None) as conn:
-            merge_patch_audio(conn, plan, chunk_paths, frame_counts, sample_rates.pop(), pauses,
-                              str(audio_path), with_effects=with_effects)
+            _merge(conn, plan, chunk_paths, frame_counts, sample_rates.pop(), pauses,
+                   str(audio_path), with_effects=with_effects)
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
     return str(audio_path)

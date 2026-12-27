@@ -20,7 +20,15 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader } from "@/components/ui/card";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { cn } from "@/lib/utils";
-import { ExtendPlan, PlannedPatch, PlannedRangeCheck, ReimportPlan, errorText, PUBLISH_STATUS_LABEL } from "./types";
+import {
+  ExtendPlan,
+  PatchDurationEstimate,
+  PlannedPatch,
+  PlannedRangeCheck,
+  ReimportPlan,
+  errorText,
+  PUBLISH_STATUS_LABEL,
+} from "./types";
 import { CheckField, SectionHead, fieldClass } from "./parts";
 
 type BuildRangeDraft = { id: number; start: string; end: string; patchSize: string };
@@ -51,6 +59,62 @@ type BuildBatchPreview = {
   blocked_end_chapter: number | null;
   blocked_patch_index: number | null;
 };
+
+type EstimatedPatch = PatchDurationEstimate & { patch_index: number };
+
+function formatEstimate(seconds: number) {
+  const minutes = Math.round(seconds / 60);
+  return minutes < 60 ? `~${minutes}p` : `~${Math.floor(minutes / 60)}g${String(minutes % 60).padStart(2, "0")}p`;
+}
+
+function listPatches(patches: EstimatedPatch[]) {
+  const shown = patches
+    .slice(0, 5)
+    .map((patch) => `#${patch.patch_index + 1} (${formatEstimate(patch.estimated_seconds ?? 0)})`)
+    .join(", ");
+  return patches.length > 5 ? `${shown} và ${patches.length - 5} patch khác` : shown;
+}
+
+/** Cảnh báo cho các patch ước tính vượt/sát giới hạn 12 giờ của YouTube. */
+function durationWarnings(patches: EstimatedPatch[]) {
+  const over = patches.filter((patch) => patch.duration_warning === "over");
+  const near = patches.filter((patch) => patch.duration_warning === "near");
+  const sizes = [...over, ...near].flatMap((patch) => patch.suggested_patch_size ?? []);
+  return {
+    over: over.length
+      ? `${over.length} patch ước tính dài hơn 12 giờ, sẽ bị dừng khi ghép audio vì YouTube không nhận: ${listPatches(over)}.`
+      : "",
+    near: near.length ? `${near.length} patch sát mức 12 giờ, có thể vượt: ${listPatches(near)}.` : "",
+    hint: sizes.length ? `Nên đặt tối đa ${Math.min(...sizes)} chương/patch.` : "",
+  };
+}
+
+function confirmDuration(patches: EstimatedPatch[]) {
+  const { over, hint } = durationWarnings(patches);
+  return !over || window.confirm([over, hint, "Vẫn tạo patch?"].filter(Boolean).join("\n\n"));
+}
+
+function DurationWarning({ patches, className }: { patches: EstimatedPatch[]; className?: string }) {
+  const { over, near, hint } = durationWarnings(patches);
+  if (!over && !near) return null;
+  return (
+    <div
+      role="alert"
+      className={cn(
+        "flex items-start gap-1.5 px-3 py-2 text-xs",
+        over ? "bg-red-50 text-red-800" : "bg-amber-50 text-amber-900",
+        className
+      )}
+    >
+      <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0" />
+      <div className="space-y-1">
+        {over && <div>{over}</div>}
+        {near && <div>{near}</div>}
+        {hint && <div className="font-medium">{hint}</div>}
+      </div>
+    </div>
+  );
+}
 
 /** Báo cáo từng patch sau khi xử lý inbox / upload kết quả: nhận audio, hoặc
  * bị từ chối kèm lý do, và trạng thái đưa vào dây chuyền YouTube. */
@@ -345,6 +409,7 @@ export function BuildPanel({
         existing_patches?: boolean;
         patches_created?: number;
         patches_replaced?: number;
+        patches_too_long?: number[];
       }>(`/books/${bookId}/reimport`, form);
       const parts = [`thêm ${result.inserted} chương`, `cập nhật ${result.updated} chương`];
       if (result.skipped_changed) {
@@ -360,6 +425,9 @@ export function BuildPanel({
       if (result.patches_created) {
         summary += ` Tự động gộp/tạo ${result.patches_created} patch`;
         summary += result.patches_replaced ? ` (gộp lại ${result.patches_replaced} patch cuối chưa đủ chương).` : ".";
+        if (result.patches_too_long?.length) {
+          summary += ` Cảnh báo: patch ${result.patches_too_long.map((index) => `#${index + 1}`).join(", ")} ước tính dài hơn 12 giờ, YouTube sẽ không nhận — hãy chia lại với ít chương hơn.`;
+        }
       } else if (result.inserted && result.existing_patches) {
         summary += " Chương mới đã được chèn đúng thứ tự mục lục và cập nhật vào patch tương ứng.";
       } else if (result.inserted) {
@@ -369,8 +437,9 @@ export function BuildPanel({
       return summary;
     });
 
-  const extendPatches = () =>
-    runIncremental(async () => {
+  const extendPatches = () => {
+    if (!confirmDuration(extendPlan?.patches ?? [])) return;
+    return runIncremental(async () => {
       const result = await post(`/books/${bookId}/patches/extend`) as { created: number; replaced?: number };
       const created = result.created;
       if (!created) return "Không có chương nào cần tạo patch.";
@@ -379,6 +448,7 @@ export function BuildPanel({
         : "";
       return `Đã tạo/cập nhật ${created} patch cho các chương mới.${regrouped}`;
     });
+  };
 
   const updateRange = (
     id: number,
@@ -444,6 +514,16 @@ export function BuildPanel({
     setBuilding(true);
     onBusyChange(true);
     try {
+      // Tính lại kế hoạch ngay trước khi tạo: range có thể đã đổi sau lần xem trước,
+      // hoặc chưa từng được xem trước.
+      const plan = await postJson<BuildBatchPreview>(`/books/${bookId}/patches/auto-build/batch-preview`, {
+        ranges: rangesPayload(),
+      });
+      if (!confirmDuration(plan.patches)) {
+        setBatchPreview(plan);
+        setRangeChecks([]);
+        return;
+      }
       const result = await postJson<{
         results: { created: number; replaced: number; kept_locked: number; blocked_patch_index?: number | null }[];
         created: number;
@@ -646,6 +726,8 @@ export function BuildPanel({
                 </button>
               </div>
 
+              <DurationWarning patches={batchPreview.patches} className="border-b border-border" />
+
               {previewIssues.length > 0 && (
                 <div
                   className={cn(
@@ -741,6 +823,7 @@ export function BuildPanel({
                           <TableHead>Số chương</TableHead>
                           <TableHead>Tên</TableHead>
                           <TableHead>Ghi chú</TableHead>
+                          <TableHead className="text-right">Ước tính</TableHead>
                           <TableHead className="text-right">Chunk</TableHead>
                         </TableRow>
                       </TableHeader>
@@ -768,6 +851,15 @@ export function BuildPanel({
                               ) : (
                                 <span className="text-muted-foreground">Mới</span>
                               )}
+                            </TableCell>
+                            <TableCell
+                              className={cn(
+                                "whitespace-nowrap py-1.5 text-right font-mono text-xs",
+                                item.duration_warning === "over" && "font-semibold text-red-700",
+                                item.duration_warning === "near" && "font-semibold text-amber-700"
+                              )}
+                            >
+                              {item.estimated_seconds != null ? formatEstimate(item.estimated_seconds) : "—"}
                             </TableCell>
                             <TableCell className="py-1.5 text-right font-mono text-xs">{item.chunk_count}</TableCell>
                           </TableRow>
@@ -1031,11 +1123,13 @@ export function BuildPanel({
                 </Button>
               )}
             </div>
+            {extendPlan && <DurationWarning patches={extendPlan.patches} className="rounded-md" />}
             {extendPlan && extendPlan.patches.length > 0 && (
               <div className="flex flex-wrap gap-1">
                 {extendPlan.patches.map((patch) => (
                   <span key={patch.patch_index} className="rounded bg-muted px-2 py-1 font-mono text-[10px]">
                     #{patch.patch_index + 1} · Ch. {patch.chapter_start + 1}–{patch.chapter_end + 1} · {patch.chunk_count} chunk
+                    {patch.estimated_seconds != null ? ` · ${formatEstimate(patch.estimated_seconds)}` : ""}
                     {patch.replaces?.length ? ` · gộp từ #${patch.replaces.map((i) => i + 1).join(", #")}` : ""}
                   </span>
                 ))}

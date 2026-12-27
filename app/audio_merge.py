@@ -11,6 +11,8 @@ from pathlib import Path
 import numpy as np
 import soundfile as sf
 
+from app.audio_info import audio_info, read_blocks, wav_format
+
 logger = logging.getLogger(__name__)
 
 _BLOCK_FRAMES = 65536
@@ -21,6 +23,32 @@ _BLOCK_FRAMES = 65536
 # out (see app/music_bed.py).
 DEFAULT_CHUNK_PAUSE_MS = 300
 DEFAULT_CHAPTER_PAUSE_MS = 1500
+
+# YouTube từ chối video dài hơn 12 giờ (hoặc 256 GB). Video của patch dài đúng bằng
+# audio, nên patch vượt mức này không bao giờ đăng được.
+YOUTUBE_MAX_SECONDS = 12 * 3600
+
+
+class AudioTooLongError(ValueError):
+    """Audio sắp ghép dài hơn giới hạn cho phép; chạy lại không khắc phục được."""
+
+
+def _format_duration(seconds: float) -> str:
+    minutes, secs = divmod(int(seconds), 60)
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours}h{minutes:02d}m{secs:02d}s"
+
+
+def ensure_max_duration(frames: int, sample_rate: int, max_seconds: float | None) -> None:
+    """Ném AudioTooLongError khi ``frames`` dài hơn ``max_seconds`` (None = không giới hạn)."""
+    if max_seconds is not None and frames > max_seconds * sample_rate:
+        raise AudioTooLongError(
+            f"audio dài {_format_duration(frames / sample_rate)}, vượt giới hạn "
+            f"{_format_duration(max_seconds)} của YouTube; hãy chia patch thành ít chương hơn rồi tạo lại")
+
+
+def pause_frame_count(pauses: list[int], sample_rate: int) -> int:
+    return sum(round(sample_rate * pause / 1000) for pause in pauses)
 
 
 def build_pause_plan(
@@ -56,12 +84,14 @@ def resolve_pauses(pause_ms, count: int) -> list[int]:
 
 
 def concat_chunks_to_wav(
-    chunks: list[np.ndarray], sample_rate: int, out_path: str, pause_ms=0
+    chunks: list[np.ndarray], sample_rate: int, out_path: str, pause_ms=0,
+    *, max_seconds: float | None = None,
 ) -> None:
     """Small scale (tens of chunks, seconds each) - safe to hold in memory.
 
     ``pause_ms`` is either one uniform gap or a per-chunk plan (see
-    :func:`resolve_pauses`).
+    :func:`resolve_pauses`). A result longer than ``max_seconds`` raises
+    AudioTooLongError before anything is written.
     """
     if chunks:
         channel_shape = None
@@ -74,6 +104,8 @@ def concat_chunks_to_wav(
             elif shape != channel_shape:
                 raise ValueError("audio chunks must have the same channel shape")
         pauses = resolve_pauses(pause_ms, len(chunks))
+        ensure_max_duration(sum(len(chunk) for chunk in chunks) + pause_frame_count(pauses, sample_rate),
+                            sample_rate, max_seconds)
         parts = []
         for i, chunk in enumerate(chunks):
             frames = round(sample_rate * pauses[i] / 1000)
@@ -83,31 +115,38 @@ def concat_chunks_to_wav(
         audio = np.concatenate(parts)
     else:
         audio = np.zeros(0, dtype=np.float32)
-    sf.write(out_path, audio, sample_rate, format="WAV", subtype="PCM_16")
+    channels = audio.shape[1] if audio.ndim > 1 else 1
+    sf.write(out_path, audio, sample_rate, format=wav_format(len(audio), channels), subtype="PCM_16")
 
 
-def concat_wavs(input_paths: list[str], out_path: str, pause_ms=0) -> None:
+def concat_wavs(input_paths: list[str], out_path: str, pause_ms=0, *,
+                max_seconds: float | None = None) -> None:
+    """Stream ``input_paths`` into one WAV (RF64 past the 4 GiB RIFF limit).
+
+    A result longer than ``max_seconds`` raises AudioTooLongError before
+    ``out_path`` is touched."""
     if not input_paths:
         raise ValueError("no input paths to merge")
     headers = []
+    total_frames = 0
     for path in input_paths:
-        with sf.SoundFile(path) as probe:
-            headers.append((probe.samplerate, probe.channels))
+        info = audio_info(path)
+        headers.append((info.samplerate, info.channels))
+        total_frames += info.frames
     sample_rate, channels = headers[0]
     if any(header != (sample_rate, channels) for header in headers[1:]):
         raise ValueError("input samplerate/channels mismatch")
     pauses = resolve_pauses(pause_ms, len(input_paths))
-    with sf.SoundFile(out_path, mode="w", samplerate=sample_rate, channels=channels, subtype="PCM_16", format="WAV") as out_f:
+    total_frames += pause_frame_count(pauses, sample_rate)
+    ensure_max_duration(total_frames, sample_rate, max_seconds)
+    with sf.SoundFile(out_path, mode="w", samplerate=sample_rate, channels=channels, subtype="PCM_16",
+                      format=wav_format(total_frames, channels)) as out_f:
         for index, path in enumerate(input_paths):
-            with sf.SoundFile(path, mode="r") as in_f:
-                pause_frames = round(sample_rate * pauses[index] / 1000)
-                if pause_frames:
-                    out_f.write(np.zeros((pause_frames, channels), dtype=np.float32) if channels > 1 else np.zeros(pause_frames, dtype=np.float32))
-                while True:
-                    block = in_f.read(frames=_BLOCK_FRAMES, dtype="float32")
-                    if block.size == 0:
-                        break
-                    out_f.write(block)
+            pause_frames = round(sample_rate * pauses[index] / 1000)
+            if pause_frames:
+                out_f.write(np.zeros((pause_frames, channels), dtype=np.float32) if channels > 1 else np.zeros(pause_frames, dtype=np.float32))
+            for block in read_blocks(path, _BLOCK_FRAMES):
+                out_f.write(block)
 
 
 def build_chapter_marks(

@@ -1,9 +1,9 @@
 """Tests for the 1:1 podcast cover: the square crop, its preview and its file.
 
-The cover is deliberately not a second piece of artwork — it is the very same
-background + overlay stack the 16:9 thumbnail uses, cut to a square. These
-tests pin that down: same pixels, different frame, plus the persistence rules
-around the crop settings.
+Without its own text layers the cover is the very same background + overlay
+stack the 16:9 thumbnail uses, cut to a square: same pixels, different frame.
+With ``podcast_cover.overlays`` the background is cut first and the cover's own
+layers are drawn on the square. Plus the persistence rules around both.
 """
 from __future__ import annotations
 
@@ -239,3 +239,81 @@ def test_cover_endpoints_404_for_an_unknown_book(client, tmp_path):
     _seed_book(client, tmp_path)
     assert client.post("/books/99/podcast-cover/regenerate").status_code == 404
     assert client.get("/books/99/podcast-cover").status_code == 404
+
+
+# ---------------------------------------------------------------------------
+# Lớp phủ riêng của bìa podcast
+# ---------------------------------------------------------------------------
+
+
+def _save(client, **extra):
+    resp = client.post("/books/1/overlay-config", data={
+        "overlays_json": json.dumps([{"text": "Tập {episode}"}]),
+        "podcast_cover_enabled": "on",
+        "podcast_cover_size": "800",
+        **extra,
+    })
+    assert resp.status_code == 200, resp.text
+    return client.get("/books/1/overlay-config").json()["config"]
+
+
+def test_own_layers_replace_the_thumbnail_text(client, tmp_path):
+    _seed_book(client, tmp_path)
+    params = {"live": "1", "podcast_cover_enabled": "on", "podcast_cover_size": "400"}
+    blank = _image(client.get("/books/1/podcast-cover-preview", params={**params, "podcast_overlays_json": "[]"}))
+    assert blank.convert("RGB").getcolors() == [(400 * 400, (20, 20, 60))], "không lớp nào = nền trơn"
+
+    layer = {"text": "Sách nói", "position": "top", "alignment": "left", "font_size": 60, "margin": 40}
+    own = {**params, "podcast_overlays_json": json.dumps([layer])}
+    first = _image(client.get("/books/1/podcast-cover-preview", params=own))
+    other_thumbnail = {**own, "overlays_json": json.dumps([{"text": "Chữ của thumbnail"}])}
+    second = _image(client.get("/books/1/podcast-cover-preview", params=other_thumbnail))
+    assert first.tobytes() != blank.tobytes()
+    assert first.tobytes() == second.tobytes(), "chữ thumbnail không được lọt vào bìa đã tách"
+
+
+def test_own_layers_are_drawn_inside_the_square(client, tmp_path):
+    """Chữ sát mép trái phải nằm trọn trong bìa, không bị khung cắt xén mất."""
+    _seed_book(client, tmp_path)
+    layer = {"text": "Bìa", "position": "center", "alignment": "left", "font_size": 120, "margin": 60,
+             "text_color": "#FFFFFF", "shadow": {"enabled": False}}
+    cover = _image(client.get("/books/1/podcast-cover-preview", params={
+        "live": "1", "podcast_cover_enabled": "on", "podcast_cover_size": "1080",
+        "podcast_overlays_json": json.dumps([layer]),
+    })).convert("L")
+    left, _, right, _ = cover.point(lambda p: 255 if p > 200 else 0).getbbox()
+    assert left >= 60 and right < 1080
+
+
+def test_own_layers_persist_and_can_go_back_to_the_crop(client, tmp_path):
+    _seed_book(client, tmp_path)
+    layer = {"text": "{book_title}", "font_size": 999}
+    saved = _save(client, podcast_overlays_json=json.dumps([layer]))["podcast_cover"]
+    assert saved["overlays"][0]["text"] == "{book_title}"
+    assert saved["overlays"][0]["font_size"] == 200, "layer của bìa cũng phải qua bước kẹp giá trị"
+    assert "podcast_cover" not in saved["overlays"][0]
+
+    assert "overlays" in _save(client)["podcast_cover"], "form cũ không gửi lớp riêng thì giữ lớp đã lưu"
+    assert "overlays" not in _save(client, podcast_overlays_json="null")["podcast_cover"]
+
+
+def test_regenerate_uses_the_saved_own_layers(client, tmp_path):
+    _seed_book(client, tmp_path)
+    _save(client, podcast_overlays_json="[]")
+    path = client.post("/books/1/podcast-cover/regenerate").json()["path"]
+    with Image.open(path) as cover:
+        assert cover.convert("RGB").getcolors() == [(800 * 800, (20, 20, 60))]
+
+
+def test_changing_only_the_cover_keeps_the_thumbnails(client, tmp_path):
+    _seed_book(client, tmp_path)
+    layer = {"text": "Tập {episode}", "box": {"enabled": True, "gradient": {"stops": ["#DC2626", "#FACC15"]}}}
+    saved = _save(client, overlays_json=json.dumps([layer]))
+    thumbnail = image_overlay.get_patch_overlay_path(1, 0)
+    thumbnail.parent.mkdir(parents=True, exist_ok=True)
+    thumbnail.write_bytes(b"png")
+
+    _save(client, overlays_json=json.dumps(saved["overlays"]), podcast_overlays_json="[]")
+    assert thumbnail.exists()
+    _save(client, overlays_json=json.dumps([{**layer, "text": "Khác"}]))
+    assert not thumbnail.exists()

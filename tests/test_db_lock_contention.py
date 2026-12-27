@@ -9,6 +9,7 @@ Each test here pins one such path and asserts the lock is free while the slow ca
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
@@ -143,3 +144,93 @@ def test_patch_publish_stage_runs_off_the_shared_connection(tmp_path, monkeypatc
     assert seen["conn"] is not conn, (
         "publish stage ran on the shared connection; it must use its own"
     )
+
+
+def _shared_request(conn):
+    from types import SimpleNamespace
+
+    state = SimpleNamespace(conn=conn, db_lock=threading.Lock())
+    return SimpleNamespace(app=SimpleNamespace(state=state), scope={"method": "GET", "path": "/x"})
+
+
+def _other_writer_can_write(tmp_path) -> bool:
+    other = db.connect(str(tmp_path / "app.db"))
+    try:
+        other.execute("PRAGMA busy_timeout = 50")
+        other.execute("UPDATE book SET title='other'")
+        other.commit()
+        return True
+    except sqlite3.OperationalError:
+        return False
+    finally:
+        other.close()
+
+
+def test_locked_conn_commits_a_forgotten_write(tmp_path, caplog):
+    """Route quên commit trên connection dùng chung từng khoá mọi writer khác."""
+    from app.deps import locked_conn
+
+    conn = _make_conn(tmp_path)
+    _insert_book(conn)
+    with locked_conn(_shared_request(conn)) as shared:
+        shared.execute("UPDATE book SET title='mine'")
+        assert not _other_writer_can_write(tmp_path)
+    assert conn.execute("SELECT title FROM book").fetchone()["title"] == "mine"
+    assert "event=db.uncommitted_write" in caplog.text
+    assert _other_writer_can_write(tmp_path)
+
+
+def test_locked_conn_rolls_back_when_the_route_fails(tmp_path):
+    from app.deps import locked_conn
+
+    conn = _make_conn(tmp_path)
+    _insert_book(conn)
+    request = _shared_request(conn)
+    with pytest.raises(ValueError):
+        with locked_conn(request) as shared:
+            shared.execute("UPDATE book SET title='half'")
+            raise ValueError("boom")
+    assert conn.execute("SELECT title FROM book").fetchone()["title"] == "Book"
+    assert not request.app.state.db_lock.locked()
+    assert _other_writer_can_write(tmp_path)
+
+
+def test_deleting_a_missing_book_releases_the_write_lock(tmp_path):
+    conn = _make_conn(tmp_path)
+    assert repository.delete_book(conn, 999, str(tmp_path)) is False
+    assert conn.in_transaction is False
+
+
+def test_busy_database_does_not_block_the_event_loop(tmp_path):
+    """claim() chạy trên event loop: DB bận chỉ được làm chậm hàng đợi, không đứng server."""
+    from app.jobqueue import store
+    from app.jobqueue.runner import JobQueue
+
+    path = str(tmp_path / "app.db")
+    conn = _make_conn(tmp_path)
+    job_id = store.enqueue(conn, "demo")
+
+    async def scenario():
+        queue = JobQueue(lambda: db.connect(path), concurrency={}, default_concurrency=1, poll_interval=.05)
+        queue.register("demo", lambda ctx: {})
+        conn.execute("BEGIN IMMEDIATE")
+        await queue.start()
+        loop = asyncio.get_running_loop()
+        worst, end = 0.0, loop.time() + 1.5
+        while loop.time() < end:
+            before = loop.time()
+            await asyncio.sleep(.01)
+            worst = max(worst, loop.time() - before)
+        held = store.get(conn, job_id).status
+        conn.rollback()
+        for _ in range(200):
+            if store.get(conn, job_id).status == "done":
+                break
+            await asyncio.sleep(.02)
+        await queue.stop(5)
+        return worst, held
+
+    worst, held = asyncio.run(scenario())
+    assert held == "pending"
+    assert worst < 2
+    assert store.get(conn, job_id).status == "done"

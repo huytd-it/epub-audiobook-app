@@ -30,7 +30,7 @@ def _patch_thumbnail(book, patch, font_path=None, *, branding=None):
     """Thumbnail YouTube của tập: ảnh MediaVault riêng nếu có, nếu không là overlay chung."""
     if image_overlay.vault_thumbnail_source(patch) is not None:
         return image_overlay.ensure_patch_thumbnail(book, patch, font_path, branding=branding)
-    return ensure_patch_overlay(book, patch, font_path, branding=branding)
+    return ensure_patch_overlay(book, patch, font_path, branding=branding, verify=True)
 
 
 STAGES = ("thumbnail", "video", "upload", "thumbnail_setting", "playlist", "published")
@@ -300,6 +300,7 @@ def build_enqueue_snapshot(conn: sqlite3.Connection, book, patch, resolved: dict
         "audio_path": media.get("audio_path") or patch.audio_path,
         "audio_fingerprint": audio_fingerprint(patch),
         "thumbnail_path": pipeline.get("thumbnail_path"),
+        "card_backdrop": image_overlay.clean_backdrop(book, patch),
         "render_config": render_config,
         "sequence": sequence,
         "backgrounds": backgrounds,

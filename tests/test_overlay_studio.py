@@ -103,8 +103,10 @@ def test_preview_live_offset_shifts_rect(client, tmp_path):
         params={"live": "1", "position": "top", "alignment": "left",
                 "offset_x": "20", "offset_y": "20"},
     ))
-    assert shifted["x"] == base["x"] + 20
-    assert shifted["y"] == base["y"] + 20
+    # Offset cũng theo khung tham chiếu 1080p: ảnh 640x360 có tỷ lệ 1/3.
+    delta = int(round(20 * 360 / 1080))
+    assert shifted["x"] == base["x"] + delta
+    assert shifted["y"] == base["y"] + delta
 
 
 def test_preview_offset_clamped_inside_image(client, tmp_path):
@@ -432,6 +434,12 @@ def test_overlay_config_accepts_advanced_layer_settings():
         "padding_x": 31,
         "padding_y": 17,
         "radius": 22,
+        "border_width": 0,
+        "border_color": "#000000",
+        "inner_width": 0,
+        "inner_color": "#000000",
+        "inner_gap": 0,
+        "gradient_stops": [],
     }
 
 
@@ -454,3 +462,16 @@ def test_overlay_config_accepts_typography_settings():
     assert layer["max_width"] == 72
     assert layer["stroke_width"] == 4
     assert layer["stroke_color"] == "#123456"
+
+
+def test_expand_overlay_text_single_chapter_is_not_a_range():
+    from types import SimpleNamespace
+
+    from app import image_overlay
+
+    book = SimpleNamespace(title="Sách")
+    patch = SimpleNamespace(name="", patch_index=0, chapter_start=4, chapter_end=4,
+                            chapter_no_start=5, chapter_no_end=5, audio_path=None)
+    assert image_overlay.expand_overlay_text("Chương {chapter}", book, patch) == "Chương 5"
+    patch.chapter_no_end = 9
+    assert image_overlay.expand_overlay_text("Chương {chapter}", book, patch) == "Chương 5-9"

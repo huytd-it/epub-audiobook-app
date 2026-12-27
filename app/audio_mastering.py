@@ -20,6 +20,7 @@ from pathlib import Path
 import soundfile as sf
 import numpy as np
 
+from app.audio_info import audio_duration
 from app.config import settings
 
 
@@ -223,6 +224,8 @@ def normalize_wav_in_place(path: str | Path) -> LoudnessMeasurement | None:
                 ),
                 "-ar", str(info.samplerate), "-ac", str(info.channels),
                 "-c:a", _pcm_codec(info.subtype),
+                # Mặc định ffmpeg ghi RIFF với header tràn khi > 4 GiB.
+                "-rf64", "auto",
                 str(temp_path),
             ],
             capture_output=True,
@@ -234,8 +237,9 @@ def normalize_wav_in_place(path: str | Path) -> LoudnessMeasurement | None:
         mastered = sf.info(str(temp_path))
         if mastered.samplerate != info.samplerate or mastered.channels != info.channels:
             raise RuntimeError("mastered WAV format does not match its source")
-        before_seconds = info.frames / info.samplerate
-        after_seconds = mastered.frames / mastered.samplerate
+        # audio_duration, không phải info.frames: nguồn có thể là WAV > 4 GiB header tràn.
+        before_seconds = audio_duration(source)
+        after_seconds = audio_duration(temp_path)
         if abs(after_seconds - before_seconds) > 0.05:
             raise RuntimeError("mastered WAV duration changed unexpectedly")
         atomic_replace(temp_path, source)

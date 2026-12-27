@@ -54,6 +54,8 @@ const SPA_ROUTES = [
   /^\/network$/,
   // Trang "Web đọc" (novel-platform): /platform; API dưới /api/platform/.
   /^\/platform$/,
+  // Trang "Mẫu thumbnail": /overlay-templates; API dưới /api/overlay-templates.
+  /^\/overlay-templates(\/(new|\d+))?$/,
 ];
 
 const isSpaNavigation = (req: { url?: string; method?: string; headers: Record<string, any> }) => {

@@ -9,7 +9,7 @@ import { Badge } from "@/components/ui/badge";
 import { Progress } from "@/components/ui/progress";
 import { Input } from "@/components/ui/input";
 import { TabBar, checkboxClass } from "@/pages/book-detail/parts";
-import { PatchThumbnail, PatchThumbnailDialog, useThumbnailVersions } from "@/pages/book-detail/PatchThumbnail";
+import { PatchThumbnail, PatchThumbnailDialog } from "@/pages/book-detail/PatchThumbnail";
 import { showToast } from "@/components/ui/toast";
 import { timeAgo } from "@/lib/recentBooks";
 
@@ -81,7 +81,6 @@ const PatchRow = React.memo(function PatchRow({
   onToggle,
   onContinue,
   onPreviewThumbnail,
-  thumbnailVersion,
 }: {
   item: PatchOverviewItem;
   checked: boolean;
@@ -89,7 +88,6 @@ const PatchRow = React.memo(function PatchRow({
   onToggle: (patchId: number, on: boolean) => void;
   onContinue: (patchIds: number[]) => void;
   onPreviewThumbnail: (item: PatchOverviewItem) => void;
-  thumbnailVersion?: number;
 }) {
   const meta = PHASE_META[item.phase];
   const canContinue = CONTINUABLE.has(item.phase);
@@ -121,7 +119,7 @@ const PatchRow = React.memo(function PatchRow({
           label={item.name || `#${item.patch_index + 1}`}
           hasPatchImage={item.has_patch_image}
           thumbnailReady={item.thumbnail_status === "done"}
-          version={thumbnailVersion}
+          contentVersion={item.thumbnail_version}
           onPreview={() => onPreviewThumbnail(item)}
         />
       </div>
@@ -203,7 +201,6 @@ export function PatchesPage() {
   const [selected, setSelected] = useState<Set<number>>(new Set());
   const [busy, setBusy] = useState(false);
   const [previewItem, setPreviewItem] = useState<PatchOverviewItem | null>(null);
-  const { versions: thumbnailVersions, bump: bumpThumbnail } = useThumbnailVersions();
 
   useEffect(() => {
     const timer = window.setTimeout(() => { setQuery(search.trim()); setPage(1); }, 300);
@@ -344,7 +341,6 @@ export function PatchesPage() {
                 onToggle={toggle}
                 onContinue={continuePatches}
                 onPreviewThumbnail={setPreviewItem}
-                thumbnailVersion={thumbnailVersions[item.patch_id]}
               />
             ))}
           </CardContent>
@@ -355,14 +351,13 @@ export function PatchesPage() {
         bookId={previewItem?.book_id ?? ""}
         patch={
           previewItem
-            ? { id: previewItem.patch_id, patch_index: previewItem.patch_index, name: previewItem.name }
+            ? { id: previewItem.patch_id, patch_index: previewItem.patch_index, name: previewItem.name, thumbnail_version: previewItem.thumbnail_version }
             : null
         }
         hasPatchImage={previewItem?.has_patch_image}
         open={previewItem !== null}
         onOpenChange={(open) => !open && setPreviewItem(null)}
         onMessage={(message) => showToast(message, "info")}
-        onRegenerated={bumpThumbnail}
       />
 
       {data && data.total_pages > 1 && (

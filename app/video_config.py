@@ -62,7 +62,7 @@ VIDEO_DEFAULTS = {
     "subtitle_background_padding": 16,
     # Tự động thêm text overlay tên giọng đọc + TTS model dưới mỗi khung hình.
     "narrator_credit_enabled": False,
-    # Thumbnail của patch làm nền tĩnh, ảnh/video nền đặt lên trên như một tấm
+    # Ảnh gốc của sách/patch (chưa vẽ chữ, logo) làm nền tĩnh, ảnh/video nền đặt lên trên như một tấm
     # card nghiêng. Góc nghiêng + chiều rộng ngẫu nhiên theo từng patch (cố định
     # suốt một video), chiều rộng nằm trong khoảng min-max (% chiều rộng khung).
     "background_card_enabled": True,

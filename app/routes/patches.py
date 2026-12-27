@@ -23,9 +23,11 @@ from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 
 from app import audio_merge, chunk_import, drive_export, google_drive, image_overlay, patch_import, repository, video_gen, video_repository, youtube
 from app import db as app_db
+from app.audio_info import audio_info
 from app.chunker import split_into_tts_chunks
 from app.config import settings
 from app.deps import locked_conn
+from app.http_cache import revalidated_file
 from app.jobqueue import store
 from app.patch_publishing import (confirm_patch_republish, discard_stale_patch_video,
                                   enqueue_patch_publish, enqueue_patch_video,
@@ -256,12 +258,12 @@ def get_patch_image(request: Request, book_id: int, patch_id: int):
             raise HTTPException(status_code=404, detail="patch not found")
         book = repository.get_book(conn, book_id)
         if patch.image_path and Path(patch.image_path).exists():
-            return FileResponse(patch.image_path)
+            return revalidated_file(request, patch.image_path)
         if book and book.background_image_path and Path(book.background_image_path).exists():
-            return FileResponse(book.background_image_path)
+            return revalidated_file(request, book.background_image_path)
         default = settings.default_background_image
         if Path(default).exists():
-            return FileResponse(default)
+            return revalidated_file(request, default)
     raise HTTPException(status_code=404, detail="no image available")
 
 
@@ -461,8 +463,12 @@ def delete_patch_video(
         ).fetchone()
         if pipeline:
             if pipeline["upload_status"] == "done":
+                # Giữ stage/upload_status (lịch sử YouTube), nhưng file local đã
+                # bị xóa nên video_status không thể tiếp tục là 'done' — nếu không
+                # UI vẫn coi patch là có video (nút xem video trỏ tới file đã xóa).
                 conn.execute(
-                    "UPDATE patch_pipeline SET video_id = NULL, video_path = NULL, "
+                    "UPDATE patch_pipeline SET video_status = 'pending', "
+                    "video_id = NULL, video_path = NULL, "
                     "updated_at = ? WHERE patch_id = ?",
                     (datetime.now(timezone.utc).isoformat(), patch_id),
                 )
@@ -577,13 +583,14 @@ def get_patch_overlay_image(request: Request, book_id: int, patch_id: int):
             background_path=patch.image_path or None,
             force=force,
             branding=branding,
+            verify=True,
         )
     if overlay and Path(overlay).exists():
-        return FileResponse(str(overlay), media_type="image/png")
+        return revalidated_file(request, overlay, "image/png")
     # Fall back to the raw patch/book background so the row still shows something.
     fallback = video_gen.resolve_patch_image(patch, book, settings.default_background_image)
     if fallback and Path(fallback).exists():
-        return FileResponse(str(fallback))
+        return revalidated_file(request, fallback)
     raise HTTPException(status_code=404, detail="Chưa có ảnh nền để tạo overlay")
 
 
@@ -1161,7 +1168,8 @@ def import_patch_from_drive(request: Request, book_id: int, patch_id: int):
             chunk_paths = [str(chunk_dir / f"chunk_{i:03d}.wav") for i in range(expected_chunk_count)]
             temp_audio = audio_path.with_name(f".{audio_path.stem}.{uuid.uuid4().hex}.tmp.wav")
             try:
-                audio_merge.concat_wavs(chunk_paths, str(temp_audio), pause_ms=300)
+                audio_merge.concat_wavs(chunk_paths, str(temp_audio), pause_ms=300,
+                                        max_seconds=audio_merge.YOUTUBE_MAX_SECONDS)
                 metadata = []
                 patch_manifest = (patch_folder or package_folder) / "manifest.json"
                 if patch_manifest.is_file():
@@ -1510,6 +1518,30 @@ async def push_youtube_descriptions(request: Request, book_id: int):
     return {"items": items, **counts, "requested": len(patch_ids)}
 
 
+@router.post("/books/{book_id}/patches/youtube-remap")
+async def remap_youtube_video_urls(request: Request, book_id: int):
+    """Dò tên video YouTube đã upload và gắn lại URL video với patch tương ứng.
+
+    Body: {dry_run: bool}. dry_run chỉ trả về kế hoạch (không ghi DB, không gọi
+    YouTube API). Nguồn gồm youtube_uploads đã xong và bảng videos cũ có
+    youtube_video_id; video cũ chưa có dòng upload sẽ được tạo dòng hoàn tất khi
+    áp dụng để patch_pipeline trỏ tới và UI hiện được link YouTube.
+    """
+    try:
+        data = await request.json()
+    except Exception:  # noqa: BLE001 - body rỗng/không hợp lệ
+        data = {}
+    if not isinstance(data, dict):
+        raise HTTPException(400, "body phải là JSON object")
+    dry_run = bool(data.get("dry_run"))
+    from app.youtube_patch_remap import remap_book_youtube_videos
+
+    with locked_conn(request) as conn:
+        if repository.get_book(conn, book_id) is None:
+            raise HTTPException(404, "book not found")
+        return remap_book_youtube_videos(conn, book_id, dry_run=dry_run)
+
+
 @router.get("/books/{book_id}/patches/{patch_id}/youtube-metadata")
 def get_youtube_metadata(request: Request, book_id: int, patch_id: int):
     with locked_conn(request) as conn:
@@ -1670,8 +1702,11 @@ async def import_patch_from_upload(
         chunk_paths = [str(chunk_dir / f"chunk_{i:03d}.wav") for i in range(expected_chunk_count)]
         temp_audio = audio_path.with_name(f".{audio_path.stem}.{uuid.uuid4().hex}.wav")
         try:
-            audio_merge.concat_wavs(chunk_paths, str(temp_audio), pause_ms=300)
+            audio_merge.concat_wavs(chunk_paths, str(temp_audio), pause_ms=300,
+                                    max_seconds=audio_merge.YOUTUBE_MAX_SECONDS)
             patch_import.install_imported_wav(temp_audio, audio_path, None)
+        except audio_merge.AudioTooLongError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         finally:
             temp_audio.unlink(missing_ok=True)
         return imported, audio_path
@@ -1740,7 +1775,7 @@ def _install_result_upload(audio_path: Path, audio: UploadFile | None, timeline_
         # A timeline on its own backfills the sidecar of audio already in place.
         if not audio_path.is_file():
             raise ValueError("chưa có audio để gắn timeline")
-        info = sf.info(str(audio_path))
+        info = audio_info(audio_path)
         checked = validate_timeline(timeline, info.samplerate, info.frames)
         if checked is not None:
             _write_timeline_sidecar(audio_path, checked)
@@ -1751,7 +1786,7 @@ def _install_result_upload(audio_path: Path, audio: UploadFile | None, timeline_
         with open(staged, "wb") as dest:
             shutil.copyfileobj(audio.file, dest)
         try:
-            info = sf.info(str(staged))
+            info = audio_info(staged)
         except sf.SoundFileError as exc:
             raise ValueError(f"WAV không hợp lệ: {exc}") from exc
         checked = validate_timeline(timeline, info.samplerate, info.frames) if timeline is not None else None

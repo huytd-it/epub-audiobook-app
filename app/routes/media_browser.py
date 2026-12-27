@@ -17,9 +17,9 @@ import mimetypes
 from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, Query, Request
-from fastapi.responses import FileResponse
 
 from app.config import settings
+from app.http_cache import revalidated_file
 
 router = APIRouter(prefix="/api/ui/media-browser", tags=["media-browser"])
 
@@ -326,7 +326,7 @@ def preview(
         raise HTTPException(status_code=404, detail="File không tồn tại")
 
     mime, _ = mimetypes.guess_type(target.name)
-    return FileResponse(str(target), media_type=mime or "application/octet-stream")
+    return revalidated_file(request, target, mime or "application/octet-stream")
 
 
 @router.get("/info")

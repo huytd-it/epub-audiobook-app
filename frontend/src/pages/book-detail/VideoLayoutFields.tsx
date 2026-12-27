@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import { Layers, Plus, Trash2, Type } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { FontFileSelect } from "@/components/common/FontSelect";
 import { cn } from "@/lib/utils";
 import { cssFontFor, useFontCatalog } from "@/lib/fonts";
 import { VideoConfig, VideoTextOverlay } from "./types";
@@ -76,7 +77,7 @@ function PreviewStage({ className, children }: { className?: string; children: (
 
 type CardConfig = Pick<VideoConfig, "background_card_enabled" | "background_card_width_min" | "background_card_width_max">;
 
-/** Chế độ card: thumbnail làm nền, ảnh/video nền đặt lên thành card nghiêng.
+/** Chế độ card: ảnh gốc của sách/tập (chưa vẽ chữ, logo) làm nền, ảnh/video nền đặt lên thành card nghiêng.
  * Góc nghiêng + chiều rộng ngẫu nhiên theo từng patch, cố định trong một video. */
 export function BackgroundCardFields({ config, onChange }: { config: CardConfig; onChange: (patch: Partial<CardConfig>) => void }) {
   const enabled = config.background_card_enabled ?? true;
@@ -96,10 +97,10 @@ export function BackgroundCardFields({ config, onChange }: { config: CardConfig;
       <div className="flex items-start justify-between gap-3">
         <div>
           <div className="flex items-center gap-2 text-xs font-semibold">
-            <Layers className="h-4 w-4 text-primary" /> Nền dạng card trên thumbnail
+            <Layers className="h-4 w-4 text-primary" /> Nền dạng card trên ảnh gốc
           </div>
           <p className="mt-1 text-[11px] leading-4 text-muted-foreground">
-            Thumbnail của tập làm nền tĩnh, ảnh/video nền đặt lên trên như một tấm card có viền và bóng đổ. Góc nghiêng
+            Ảnh nền gốc của sách (chưa chèn chữ, logo) làm nền tĩnh, ảnh/video nền đặt lên trên như một tấm card có viền và bóng đổ. Góc nghiêng
             (1,5°-4,5°) và chiều rộng được chọn ngẫu nhiên theo từng tập, giữ cố định suốt một video.
           </p>
         </div>
@@ -211,14 +212,7 @@ export function VideoTextOverlayFields({ value, onChange }: { value: VideoTextOv
           />
           <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
             <Field label="Font">
-              <select className={selectClass} style={cssFontFor(layer.font_path, catalog)} value={layer.font_path} onChange={(event) => update(index, { font_path: event.target.value })}>
-                <option value="">Mặc định</option>
-                {catalog.fonts.map((font) => (
-                  <option key={font.path} value={font.path} style={cssFontFor(font.path, catalog)}>
-                    {font.name}
-                  </option>
-                ))}
-              </select>
+              <FontFileSelect value={layer.font_path} onChange={(font_path) => update(index, { font_path })} />
             </Field>
             <Field label={`Cỡ chữ: ${layer.font_size}`}>
               <input className="w-full accent-primary" type="range" min="12" max="240" step="2" value={layer.font_size} onChange={(event) => update(index, { font_size: Number(event.target.value) })} />
