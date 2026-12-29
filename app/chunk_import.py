@@ -14,18 +14,22 @@ chỗ, nên bảng Mục lục / tab Audio của chương thấy chúng. Key man
 from __future__ import annotations
 
 import json
+import logging
 import shutil
 import zipfile
 from collections.abc import Callable, Iterator
-from contextlib import AbstractContextManager, nullcontext
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 import soundfile as sf
 
-from app import audio_merge, chunk_store, repository
+from app import audio_merge, chunk_store, repository, scene_music
+from app.audio_finish import validate_finish
 from app.audio_mastering import level_chunk_loudness
+
+logger = logging.getLogger(__name__)
 
 CHUNK_MARKER_SUFFIX = ".chunks.json"
 _PATCH_FOLDER_PREFIX = "patch_"
@@ -127,9 +131,9 @@ def assemble_patch_from_chunks(
 ) -> str:
     """Install ``source``'s chunks into the chapter stores and merge the patch audio.
 
-    ``db()`` yields the connection and is entered only around the short DB reads
-    (and the effects mix), so a route can pass its locked_conn and keep the heavy
-    file I/O off the shared connection. Returns the patch audio path; the caller
+    ``db()`` yields the connection and is entered only around the short DB reads, so
+    a route can pass its locked_conn and keep the heavy file I/O off the shared
+    connection. Returns the patch audio path; the caller
     marks the patch done and runs its automation."""
     from app.production_defaults import get_effective_audio_config
 
@@ -151,6 +155,8 @@ def assemble_patch_from_chunks(
             conn, patch, max_chars=max_chars or None, dialogue_aware=dialogue_aware
         )
         audio_config = get_effective_audio_config(conn, book)
+        effects = repository.list_sound_effects(conn) if with_effects else []
+        music = scene_music.load_library(conn, book, validate_finish(audio_config))
     plan = repository.build_chunk_plan_from_inputs(plan_inputs)
     if not plan:
         raise ChunkImportError("patch không có nội dung đọc được")
@@ -172,8 +178,7 @@ def assemble_patch_from_chunks(
                 != {item["chapter_index"] for item in plan}):
             raise ChunkImportError(
                 "văn bản patch đã đổi kể từ lúc export (chunk không còn khớp) - export lại patch này")
-        return _assemble_from_manifest_plan(db, patch, source, manifest_plan, audio_config,
-                                            with_effects=with_effects)
+        return _assemble_from_manifest_plan(patch, source, manifest_plan, audio_config, effects, music)
 
     paths = [source.output_dir / f"chunk_{index:03d}.wav" for index in range(len(plan))]
     missing = [path.name for path in paths if not path.is_file()]
@@ -212,25 +217,29 @@ def assemble_patch_from_chunks(
     if len(sample_rates) != 1:
         raise ChunkImportError(f"chunk có sample rate lệch nhau {sorted(sample_rates)}")
 
-    pauses = audio_merge.build_pause_plan(
-        plan, audio_config["chunk_pause_ms"], audio_config["chapter_pause_ms"])
     audio_path = repository.get_patch_audio_path(patch.book_id, patch.patch_index)
     audio_path.parent.mkdir(parents=True, exist_ok=True)
     chunk_paths = [str(cache.path(local)) for cache, local in targets]
-    with db() if with_effects else nullcontext(None) as conn:
-        _merge(conn, plan, chunk_paths, frame_counts, sample_rates.pop(), pauses,
-               str(audio_path), with_effects=with_effects)
+    _merge(plan, chunk_paths, frame_counts, sample_rates.pop(), str(audio_path), audio_config, effects, music)
     return str(audio_path)
 
 
-def _merge(*args, **kwargs) -> None:
+def _merge(plan: list[dict], chunk_paths: list[str], frame_counts: list[int], sample_rate: int,
+           audio_path: str, audio_config: dict, effects: list[dict],
+           music: scene_music.MusicLibrary | None) -> None:
     """merge_patch_audio, với patch quá dài báo thành lỗi import (không retry được)."""
     from app.jobqueue.handlers.audiobook_tts import merge_patch_audio
 
+    finish = validate_finish(audio_config)
+    pauses = audio_merge.build_pause_plan(plan, audio_config["chunk_pause_ms"], audio_config["chapter_pause_ms"],
+                                          natural=finish["natural_pauses"])
     try:
-        merge_patch_audio(*args, **kwargs)
+        notes = merge_patch_audio(plan, chunk_paths, frame_counts, sample_rate, pauses, audio_path,
+                                  effects=effects, music=music, finish=finish)
     except audio_merge.AudioTooLongError as exc:
         raise ChunkImportError(str(exc)) from exc
+    for note in notes:
+        logger.info("%s: %s", Path(audio_path).name, note)
 
 
 def _manifest_plan(manifest: dict) -> list[dict] | None:
@@ -254,8 +263,9 @@ def _manifest_plan(manifest: dict) -> list[dict] | None:
     return plan or None
 
 
-def _assemble_from_manifest_plan(db, patch, source: PatchChunkSource, plan: list[dict],
-                                 audio_config: dict, *, with_effects: bool) -> str:
+def _assemble_from_manifest_plan(patch, source: PatchChunkSource, plan: list[dict],
+                                 audio_config: dict, effects: list[dict],
+                                 music: scene_music.MusicLibrary | None) -> str:
     """Merge ``source``'s chunks along the manifest's own plan.
 
     Their text is not this book's chapter text, so they stay out of the chapter
@@ -291,11 +301,7 @@ def _assemble_from_manifest_plan(db, patch, source: PatchChunkSource, plan: list
             sample_rates.add(int(rate))
         if len(sample_rates) != 1:
             raise ChunkImportError(f"chunk có sample rate lệch nhau {sorted(sample_rates)}")
-        pauses = audio_merge.build_pause_plan(
-            plan, audio_config["chunk_pause_ms"], audio_config["chapter_pause_ms"])
-        with db() if with_effects else nullcontext(None) as conn:
-            _merge(conn, plan, chunk_paths, frame_counts, sample_rates.pop(), pauses,
-                   str(audio_path), with_effects=with_effects)
+        _merge(plan, chunk_paths, frame_counts, sample_rates.pop(), str(audio_path), audio_config, effects, music)
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
     return str(audio_path)

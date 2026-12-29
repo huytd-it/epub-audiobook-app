@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import subprocess
 import tempfile
 from dataclasses import dataclass
@@ -33,6 +34,14 @@ VIDEO_TARGET_LUFS = -14.0
 TARGET_TRUE_PEAK_DBFS = -1.5
 TARGET_LRA = 11.0
 VIDEO_SAMPLE_RATE = 48_000
+# Close enough to the target that no listener can tell: below this a file is left
+# alone, and a master that lands further away is redone with corrected gain.
+LOUDNESS_TOLERANCE_LU = 0.3
+_MASTERING_PASSES = 3
+# The limiter works on an oversampled signal, so its ceiling is a true peak; this keeps
+# room for the ripple of resampling back down.
+_LIMITER_MARGIN_DB = 0.2
+_LIMITER_OVERSAMPLING = 4
 
 
 @dataclass(frozen=True)
@@ -45,38 +54,25 @@ class LoudnessMeasurement:
 
 
 def loudnorm_filter(
-    measurement: LoudnessMeasurement | None = None,
     *,
     target_lufs: float = TARGET_LUFS,
     sample_rate: int | None = None,
-    dither: bool = False,
     print_format: str | None = None,
 ) -> str:
     """Build the shared FFmpeg loudnorm chain.
 
-    A supplied first-pass measurement enables the accurate second pass used for
-    WAV mastering. Video mixes assembled inside one filter graph use the dynamic
-    one-pass form because narration and music do not exist as a mixed file yet.
+    Video mixes assembled inside one filter graph use the dynamic one-pass form
+    because narration and music do not exist as a mixed file yet. WAV mastering does
+    not use loudnorm for the gain: see _master_filter.
     """
     chain = (
         f"loudnorm=I={target_lufs:g}:TP={TARGET_TRUE_PEAK_DBFS:g}:"
         f"LRA={TARGET_LRA:g}"
     )
-    if measurement is not None:
-        chain += (
-            f":measured_I={measurement.input_i:g}"
-            f":measured_TP={measurement.input_tp:g}"
-            f":measured_LRA={measurement.input_lra:g}"
-            f":measured_thresh={measurement.input_thresh:g}"
-            f":offset={measurement.target_offset:g}:linear=true"
-        )
     if print_format:
         chain += f":print_format={print_format}"
     if sample_rate:
-        resample = f"aresample={int(sample_rate)}:resampler=soxr:precision=28"
-        if dither:
-            resample += ":dither_method=triangular_hp"
-        chain += f",{resample}"
+        chain += f",aresample={int(sample_rate)}:resampler=soxr:precision=28"
     return chain
 
 
@@ -182,8 +178,37 @@ def level_chunk_loudness(audio: np.ndarray) -> np.ndarray:
     return np.ascontiguousarray(out, dtype=np.float32)
 
 
+def _master_filter(gain_db: float, info) -> str:
+    """One constant gain plus a true-peak limiter, ending in an ebur128 readout.
+
+    loudnorm's ``linear=true`` silently falls back to its dynamic mode whenever the
+    gain would push a peak past the ceiling, which is every narration patch we have
+    (-22 LUFS, peaks at -3 dB). Dynamic mode rides the level from second to second, so
+    the voice and the noise bed under it breathe. A fixed gain keeps the noise steady
+    and only the few loudest syllables are touched, for milliseconds."""
+    rate = int(info.samplerate)
+    ceiling = 10.0 ** ((TARGET_TRUE_PEAK_DBFS - _LIMITER_MARGIN_DB) / 20.0)
+    # Dither here, at the 16-bit conversion; ebur128 works in double and would
+    # otherwise make the encoder's plain truncation the final step.
+    dither = ":dither_method=triangular_hp:osf=s16" if info.subtype == "PCM_16" else ""
+    return (
+        f"volume={gain_db:.3f}dB:precision=float,"
+        f"aresample={rate * _LIMITER_OVERSAMPLING}:resampler=soxr,"
+        f"alimiter=limit={ceiling:.5f}:attack=5:release=60:level=disabled:latency=1,"
+        f"aresample={rate}:resampler=soxr:precision=28{dither},"
+        "ebur128=framelog=quiet"
+    )
+
+
+def _integrated_loudness(stderr: str) -> float:
+    found = re.findall(r"\bI:\s+(-?[\d.]+) LUFS", stderr)
+    if not found:
+        raise RuntimeError("FFmpeg ebur128 did not return a measurement")
+    return float(found[-1])
+
+
 def normalize_wav_in_place(path: str | Path) -> LoudnessMeasurement | None:
-    """Two-pass loudness-master one WAV atomically, preserving its format.
+    """Loudness-master one WAV atomically, preserving its format and frame count.
 
     Already-mastered files stay byte-for-byte untouched to prevent cumulative
     processing when a complete book is assembled from mastered patch WAVs.
@@ -200,9 +225,8 @@ def normalize_wav_in_place(path: str | Path) -> LoudnessMeasurement | None:
             return None
         raise
     if (
-        abs(measurement.input_i - TARGET_LUFS) <= 0.15
+        abs(measurement.input_i - TARGET_LUFS) <= LOUDNESS_TOLERANCE_LU
         and measurement.input_tp <= TARGET_TRUE_PEAK_DBFS + 0.05
-        and measurement.input_lra <= TARGET_LRA + 0.1
     ):
         return measurement
 
@@ -212,28 +236,30 @@ def normalize_wav_in_place(path: str | Path) -> LoudnessMeasurement | None:
     os.close(fd)
     temp_path = Path(temp_name)
     try:
-        subprocess.run(
-            [
-                settings.get_ffmpeg_path(), "-y", "-hide_banner", "-nostdin", "-nostats",
-                "-i", str(source), "-map", "0:a:0", "-vn",
-                "-af", loudnorm_filter(
-                    measurement,
-                    sample_rate=info.samplerate,
-                    dither=True,
-                    print_format="summary",
-                ),
-                "-ar", str(info.samplerate), "-ac", str(info.channels),
-                "-c:a", _pcm_codec(info.subtype),
-                # Mặc định ffmpeg ghi RIFF với header tràn khi > 4 GiB.
-                "-rf64", "auto",
-                str(temp_path),
-            ],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            check=True,
-        )
+        gain_db = TARGET_LUFS - measurement.input_i
+        for _ in range(_MASTERING_PASSES):
+            result = subprocess.run(
+                [
+                    settings.get_ffmpeg_path(), "-y", "-hide_banner", "-nostdin", "-nostats",
+                    "-i", str(source), "-map", "0:a:0", "-vn",
+                    "-af", _master_filter(gain_db, info),
+                    "-ar", str(info.samplerate), "-ac", str(info.channels),
+                    "-c:a", _pcm_codec(info.subtype),
+                    # Mặc định ffmpeg ghi RIFF với header tràn khi > 4 GiB.
+                    "-rf64", "auto",
+                    str(temp_path),
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=True,
+            )
+            # What the limiter shaved off lowers the loudness a little; make up for it.
+            missing_db = TARGET_LUFS - _integrated_loudness(result.stderr)
+            if abs(missing_db) <= LOUDNESS_TOLERANCE_LU:
+                break
+            gain_db += missing_db
         mastered = sf.info(str(temp_path))
         if mastered.samplerate != info.samplerate or mastered.channels != info.channels:
             raise RuntimeError("mastered WAV format does not match its source")

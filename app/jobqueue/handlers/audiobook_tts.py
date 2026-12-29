@@ -10,16 +10,19 @@ import asyncio
 import json
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
 from pathlib import Path
 
 import soundfile as sf
 from app.audio_info import audio_info
 
-from app import audio_merge, chunk_store, repository, subtitle_gen
+from app import (audio_finish, audio_merge, chunk_store, repository, scene_model, scene_music, sound_effects,
+                 subtitle_gen)
 from app.audio_mastering import level_chunk_loudness, normalize_wav_in_place
 from app.config import settings
 from app.jobqueue import store
 from app.jobqueue.models import JobFatalError
+from app.speech_align import is_cut_short
 
 _engines = {}
 _thread_local = threading.local()
@@ -202,6 +205,28 @@ def _engine_fingerprint(engine, engine_id: str) -> str:
 def _engine_voice(engine) -> str | None:
     voice = getattr(engine, "voice", None)
     return voice if isinstance(voice, str) else None
+
+
+# Model tự hồi quy thỉnh thoảng dừng sớm và bỏ mất phần sau của chunk (đo trên kho
+# ZeroTTS: 538/162351 chunk, có chunk 345 ký tự chỉ ra 1,3 giây). Chúng lấy mẫu ngẫu
+# nhiên nên đọc lại là đủ; giọng cloud đọc y hệt mỗi lần nên không kiểm.
+_SAMPLING_ENGINES = frozenset({"zerotts", "voxcpm2", "omnivoice", "vieneu-fast"})
+_SYNTHESIS_ATTEMPTS = 3
+
+
+def _synthesize_whole(ctx, engine, engine_id: str, label: str, text: str, **reference):
+    """Tổng hợp một chunk, đọc lại nếu audio quá ngắn so với văn bản; hết lượt thì giữ
+    bản dài nhất thay vì làm hỏng cả patch."""
+    best = None
+    for attempt in range(1, _SYNTHESIS_ATTEMPTS + 1):
+        audio = engine.synthesize_chunk(text, **reference)
+        if best is None or len(audio) > len(best):
+            best = audio
+        if engine_id not in _SAMPLING_ENGINES or not is_cut_short(text, len(audio) / engine.sample_rate):
+            return audio
+        ctx.log(f"{label} đọc cụt ({len(audio) / engine.sample_rate:.1f}s cho {len(text)} ký tự), "
+                f"lần {attempt}/{_SYNTHESIS_ATTEMPTS}")
+    return best
 
 
 def _patch_display_range(patch) -> tuple[int, int]:
@@ -396,7 +421,12 @@ def synthesize_patch(
     # One gap per chunk instead of one for the whole patch: a chunk that opens a
     # chapter gets the longer chapter pause. Timeline, audio and captions all
     # take the same plan, so they cannot drift apart.
-    pauses = audio_merge.build_pause_plan(plan, chunk_pause_ms, chapter_pause_ms)
+    from app.production_defaults import get_effective_audio_config
+
+    finish = audio_finish.validate_finish(get_effective_audio_config(ctx.conn, book))
+    pauses = audio_merge.build_pause_plan(plan, chunk_pause_ms, chapter_pause_ms, natural=finish["natural_pauses"])
+    effects = repository.list_sound_effects(ctx.conn) if with_effects else []
+    music = scene_music.load_library(ctx.conn, book, finish)
 
     ref_wav = book.voice_clip_path if book else None
     ref_text = book.voice_transcript if book else None
@@ -448,8 +478,9 @@ def synthesize_patch(
                 worker_engine = get_worker_engine(engine_id, selected_voice, tts_options)
                 ctx.log(f"chunk {index + 1}/{total} văn bản: {item['text']}")
                 try:
-                    arr = level_chunk_loudness(worker_engine.synthesize_chunk(
-                        item["text"], reference_wav_path=ref_wav, prompt_text=ref_text))
+                    arr = level_chunk_loudness(_synthesize_whole(
+                        ctx, worker_engine, engine_id, f"chunk {index + 1}/{total}", item["text"],
+                        reference_wav_path=ref_wav, prompt_text=ref_text))
                     return index, arr, worker_engine.sample_rate
                 finally:
                     report_chunk_finished(index)
@@ -479,7 +510,8 @@ def synthesize_patch(
                 report_chunk_started(index)
                 ctx.log(f"chunk {index + 1}/{total} văn bản: {item['text']}")
                 try:
-                    arr = chunk_engine.synthesize_chunk(item["text"], reference_wav_path=ref_wav, prompt_text=ref_text)
+                    arr = _synthesize_whole(ctx, chunk_engine, engine_id, f"chunk {index + 1}/{total}",
+                                            item["text"], reference_wav_path=ref_wav, prompt_text=ref_text)
                 finally:
                     report_chunk_finished(index)
                 arr = level_chunk_loudness(arr)
@@ -494,9 +526,13 @@ def synthesize_patch(
         sample_rate = rates.pop()
         frame_counts = [len(a) for a in wavs]
         chapters, _ = audio_merge.build_chapter_marks(plan, frame_counts, sample_rate, pauses)
+        mix = build_mixer(plan, wavs, frame_counts, sample_rate, pauses,
+                          effects=effects, music=music, finish=finish, seed=audio_path)
         audio_merge.atomic_write_wav(audio_path, lambda p: audio_merge.concat_chunks_to_wav(
-            wavs, sample_rate, p, pause_ms=pauses, max_seconds=audio_merge.YOUTUBE_MAX_SECONDS))
-        _apply_effects(ctx.conn, with_effects, audio_path, plan)
+            wavs, sample_rate, p, pause_ms=pauses, max_seconds=audio_merge.YOUTUBE_MAX_SECONDS, mixer=mix.mixer))
+        scene_music.write_credits(audio_path, mix.cues)
+        for note in mix.notes:
+            ctx.log(note)
         normalize_wav_in_place(audio_path)
         audio_merge.try_write_timeline(timeline_path, sample_rate, chapters, audio_info(audio_path).frames)
         subtitle_gen.try_generate(subtitle_path, plan, frame_counts, sample_rate, pauses)
@@ -533,10 +569,12 @@ def synthesize_patch(
             if not frames or not rate:
                 info = sf.info(str(cache.path(local)))
                 frames, rate = info.frames, info.samplerate
-            sample_rates.add(rate)
-            frame_counts.append(frames)
-            reused += 1
-            continue
+            if engine_id not in _SAMPLING_ENGINES or not is_cut_short(item["text"], frames / rate):
+                sample_rates.add(rate)
+                frame_counts.append(frames)
+                reused += 1
+                continue
+            ctx.log(f"chunk {index + 1}/{total} trong kho đọc cụt ({frames / rate:.1f}s), tổng hợp lại")
         tasks.append((index, item, cache, local, key, voice))
         frame_counts.append(0)
 
@@ -563,8 +601,9 @@ def synthesize_patch(
         report_chunk_started(index)
         ctx.log(f"chunk {index + 1}/{total} văn bản: {item['text']}")
         try:
-            arr = level_chunk_loudness(worker_engine.synthesize_chunk(
-                item["text"], reference_wav_path=ref_wav, prompt_text=ref_text))
+            arr = level_chunk_loudness(_synthesize_whole(
+                ctx, worker_engine, engine_id, f"chunk {index + 1}/{total}", item["text"],
+                reference_wav_path=ref_wav, prompt_text=ref_text))
         finally:
             report_chunk_finished(index)
         rate = worker_engine.sample_rate
@@ -632,39 +671,62 @@ def synthesize_patch(
 
     ctx.progress(total, total, phase="merging")
     chunk_paths = [str(cache.path(local)) for cache, local in targets]
-    merge_patch_audio(ctx.conn, plan, chunk_paths, frame_counts, sample_rate, pauses,
-                      audio_path, with_effects=with_effects)
+    for note in merge_patch_audio(plan, chunk_paths, frame_counts, sample_rate, pauses,
+                                  audio_path, effects=effects, music=music, finish=finish):
+        ctx.log(note)
     ctx.progress(total, total, phase="synthesizing")
     return audio_path, total
 
 
-def merge_patch_audio(conn, plan: list[dict], chunk_paths: list[str], frame_counts: list[int],
+@dataclass(frozen=True)
+class PatchMix:
+    """Bộ trộn của một patch, dòng nhật ký, và các đoạn nhạc phải ghi nguồn."""
+
+    mixer: audio_finish.PatchMixer
+    notes: list[str]
+    cues: list[dict]
+
+
+def build_mixer(plan: list[dict], sources: list, frame_counts: list[int], sample_rate: int,
+                pauses: list[int], *, effects: list[dict], finish: dict, seed: str,
+                music: scene_music.MusicLibrary | None = None) -> PatchMix:
+    """Bộ trộn nền ồn + nhạc nền theo cảnh + hiệu ứng của một patch."""
+    name = Path(seed).name
+    try:
+        placed = sound_effects.plan_effects(plan, sources, frame_counts, sample_rate, pauses, effects, seed=name)
+        scenes = scene_music.plan_music(plan, frame_counts, sample_rate, pauses, music, seed=name)
+    finally:
+        scene_model.release()
+    total = sum(frame_counts) + audio_merge.pause_frame_count(pauses, sample_rate)
+    mixer = audio_finish.PatchMixer(sample_rate, total, finish, placed.clips, beds=scenes.beds, seed=name)
+    notes = (placed.log_lines() if effects else []) + (scenes.log_lines() if music else [])
+    return PatchMix(mixer, notes, scenes.cues)
+
+
+def merge_patch_audio(plan: list[dict], chunk_paths: list[str], frame_counts: list[int],
                       sample_rate: int, pauses: list[int], audio_path: str, *,
-                      with_effects: bool) -> None:
-    """Ghép chunk đã có trên đĩa thành audio patch: nối theo pause plan, effects,
-    normalize, rồi timeline + phụ đề từ cùng frame_counts. Dùng chung cho chunk tổng
-    hợp tại chỗ và chunk tải về từ Colab/Kaggle (app/chunk_import.py), nên hai nguồn
-    cho ra cùng một kiểu audio."""
+                      effects: list[dict], finish: dict,
+                      music: scene_music.MusicLibrary | None = None) -> list[str]:
+    """Ghép chunk đã có trên đĩa thành audio patch: nối theo pause plan, trộn nền ồn và
+    hiệu ứng, normalize, rồi timeline + phụ đề từ cùng frame_counts. Dùng chung cho chunk
+    tổng hợp tại chỗ và chunk tải về từ Colab/Kaggle (app/chunk_import.py), nên hai nguồn
+    cho ra cùng một kiểu audio.
+
+    ``effects`` là thư viện hiệu ứng (rỗng = tắt), ``music`` là kho nhạc theo cảnh (None =
+    tắt), ``finish`` là cấu hình nền (audio_finish.validate_finish). Trả về các dòng nhật ký
+    về hiệu ứng và nhạc đã đặt."""
     audio_path_obj = Path(audio_path)
     chapters, _ = audio_merge.build_chapter_marks(plan, frame_counts, sample_rate, pauses)
+    mix = build_mixer(plan, chunk_paths, frame_counts, sample_rate, pauses,
+                      effects=effects, music=music, finish=finish, seed=audio_path)
     audio_merge.atomic_write_wav(audio_path, lambda p: audio_merge.concat_wavs(
-        chunk_paths, p, pause_ms=pauses, max_seconds=audio_merge.YOUTUBE_MAX_SECONDS))
-    _apply_effects(conn, with_effects, audio_path, plan)
+        chunk_paths, p, pause_ms=pauses, max_seconds=audio_merge.YOUTUBE_MAX_SECONDS, mixer=mix.mixer))
+    scene_music.write_credits(audio_path, mix.cues)
     normalize_wav_in_place(audio_path)
     audio_merge.try_write_timeline(audio_path_obj.with_suffix(".timeline.json"), sample_rate, chapters,
                                    audio_info(audio_path).frames)
     subtitle_gen.try_generate(audio_path_obj.with_suffix(".ass"), plan, frame_counts, sample_rate, pauses)
-
-
-def _apply_effects(conn, with_effects: bool, audio_path: str, plan: list[dict]) -> None:
-    """Overlay sound-effect clips onto the merged patch audio. Shared with the
-    LightTTS preview path so effects behave identically for every engine."""
-    if not with_effects:
-        return
-    from app.routes.text_studio import _mix_effects
-
-    mixed = _mix_effects(Path(audio_path).read_bytes(), "\n\n".join(i["text"] for i in plan), conn)
-    Path(audio_path).write_bytes(mixed)
+    return mix.notes
 
 
 def finalize_book_if_ready(ctx, book_id: int) -> str | None:

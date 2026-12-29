@@ -21,6 +21,7 @@ from app.validation import sort_chapters_by_number
 from app.youtube_metadata import get_book_youtube_config, save_book_youtube_config
 from app.video_config import save_book_video_config, validate_video_config
 from app.audio_merge import DEFAULT_CHAPTER_PAUSE_MS, DEFAULT_CHUNK_PAUSE_MS
+from app.audio_finish import DEFAULT_FINISH, validate_finish
 from app.production_defaults import (get_effective_audio_config, get_effective_branding_config,
                                      get_effective_kaggle_config,
                                      get_effective_normalization_options,
@@ -601,21 +602,25 @@ async def save_audio_settings(request: Request, book_id: int):
     chunk_pause_ms = validate_pause_ms(data.get("chunk_pause_ms"), DEFAULT_CHUNK_PAUSE_MS)
     chapter_pause_ms = validate_pause_ms(data.get("chapter_pause_ms"), DEFAULT_CHAPTER_PAUSE_MS)
     with locked_conn(request) as conn:
-        if repository.get_book(conn, book_id) is None:
+        book = repository.get_book(conn, book_id)
+        if book is None:
             raise HTTPException(404, "book not found")
+        # Client cũ không gửi các khoá hoàn thiện: giữ giá trị sách đang dùng.
+        finish = validate_finish({**get_effective_audio_config(conn, book),
+                                  **{key: data[key] for key in DEFAULT_FINISH if data.get(key) is not None}})
         conn.execute("UPDATE book SET tts_model=?, tts_voice_id=?, tts_max_chars=?, tts_with_effects=?, updated_at=CURRENT_TIMESTAMP WHERE id=?", (model_id, voice_id or None, max_chars or None, int(with_effects), book_id))
         # The pauses have no columns of their own; they live in the book's
         # automation_config alongside the other per-group sections. Same for the
         # dialogue voice, which only matters to the chunker's "dialogue" chunks.
         save_book_audio_section(conn, book_id, chunk_pause_ms=chunk_pause_ms,
                                 chapter_pause_ms=chapter_pause_ms, tts_options=tts_options,
-                                dialogue_voice_id=dialogue_voice_id)
+                                dialogue_voice_id=dialogue_voice_id, **finish)
         conn.commit()
         set_book_group_mode_db(conn, book_id, "audio", "custom")
     return {"model_id": model_id, "voice_id": voice_id, "max_chars": max_chars,
             "dialogue_voice_id": dialogue_voice_id,
             "with_effects": with_effects, "chunk_pause_ms": chunk_pause_ms,
-            "chapter_pause_ms": chapter_pause_ms, "tts_options": tts_options}
+            "chapter_pause_ms": chapter_pause_ms, "tts_options": tts_options, **finish}
 
 
 @router.get("/books/{book_id}/export-audio-settings")

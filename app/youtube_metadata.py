@@ -578,6 +578,25 @@ def _music_lines(music) -> list[str]:
     return lines
 
 
+def _scene_music_lines(tracks) -> list[str]:
+    """Ghi nguồn nhạc nền theo cảnh. Dòng đầu của ``license`` là tên bản nhạc và tác giả,
+    phần sau là giấy phép; các bản cùng giấy phép dùng chung một lần ghi, vì một tập có
+    thể dùng cả chục bản mà mô tả YouTube chỉ có 5000 ký tự."""
+    groups: dict[str, list[str]] = {}
+    for track in tracks or []:
+        first, _, terms = (track.get("license") or "").strip().partition("\n")
+        names = groups.setdefault(terms.strip(), [])
+        if (first or track.get("name") or "") not in names:
+            names.append(first or track.get("name") or "")
+    if not groups:
+        return []
+    lines = ["🎵 Nhạc nền theo cảnh:"]
+    for terms, names in groups.items():
+        lines += [name for name in names if name]
+        lines += terms.splitlines()
+    return lines
+
+
 def _fit_description(blocks: list[list[str]], limit: int = YOUTUBE_DESCRIPTION_LIMIT) -> str:
     """Join the description blocks, shortening the chapter list until it fits.
 
@@ -648,7 +667,7 @@ def render_playlist_description(book_title: str, config: dict) -> str:
         return ""
 
 
-def _default_description(values: dict, chapter_titles, music, extra: str = "", playlist_lines=(), excerpt: str = "", chapters_shown: bool = True) -> str:
+def _default_description(values: dict, chapter_titles, music, extra: str = "", playlist_lines=(), excerpt: str = "", chapters_shown: bool = True, scene_music=()) -> str:
     """Fallback description so videos never upload with an empty one."""
     line = f"Tập {values['episode_number']} - {format_chapter_range(values['chapter_start'], values['chapter_end'])}"
     if values["patch_name"]:
@@ -663,6 +682,7 @@ def _default_description(values: dict, chapter_titles, music, extra: str = "", p
         list(playlist_lines),
         [CHAPTER_SECTION_HEADING, *chapters] if chapters else [],
         _music_lines(music),
+        _scene_music_lines(scene_music),
         extra.split("\n") if extra else [],
         [_hashtags(values["book_title"], values["genre_tags"])],
     ])
@@ -807,8 +827,12 @@ def resolve_patch_youtube_metadata(book, patch, override: dict | None, context: 
         # so only an author-written description gets the block appended.
         description = _default_description(
             values, chapter_titles, context.get("music"), extra, playlist_block, excerpt,
-            chapters_shown=config["chapters_enabled"])
+            chapters_shown=config["chapters_enabled"], scene_music=context.get("scene_music"))
     else:
+        # Giấy phép nhạc bắt buộc ghi nguồn, nên phần này được chỗ trước các khối tuỳ chọn.
+        credit = "\n".join(_scene_music_lines(context.get("scene_music")))
+        if credit and credit not in description:
+            description = f"{description[:YOUTUBE_DESCRIPTION_LIMIT - len(credit) - 2].rstrip()}\n\n{credit}"
         # The playlist link sits above the chapter list, and the extended block last.
         if playlist_block and playlist_url(playlist["playlist_id"]) not in description:
             candidate = f"{description.rstrip()}\n\n" + "\n".join(playlist_block) if description else "\n".join(playlist_block)

@@ -11,9 +11,13 @@ renders with exactly what this endpoint reports.
 """
 from __future__ import annotations
 
-from fastapi import APIRouter, HTTPException, Request
+import asyncio
+from urllib.parse import quote
 
-from app import repository
+from fastapi import APIRouter, HTTPException, Request
+from starlette.responses import Response
+
+from app import audio_preview, repository, scene_model, scene_music
 from app.deps import locked_conn
 from app.production_defaults import (GROUPS, get_effective_audio_config,
                                      get_effective_branding_config,
@@ -25,7 +29,7 @@ from app.production_defaults import (GROUPS, get_effective_audio_config,
                                      get_group_mode, parse_book_config, set_book_group_mode_db,
                                      save_global_production_defaults,
                                      bulk_apply_group,
-                                     save_book_branding_config)
+                                     save_book_branding_config, validate_audio_config)
 
 router = APIRouter()
 
@@ -113,6 +117,42 @@ async def save_production_settings(request: Request):
         "updated_at": saved["updated_at"],
         "defaults": {group: saved[group] for group in GROUPS},
     }
+
+
+@router.post("/production-settings/audio-preview")
+async def preview_audio_finish(request: Request):
+    """Đoạn chunk thật ghép với cấu hình đang chỉnh, chưa cần lưu: ~20 giây, hoặc hơn một
+    phút quanh một cảnh có nhạc/hiệu ứng khi hai thứ đó được bật."""
+    data = await request.json()
+    if not isinstance(data, dict):
+        raise HTTPException(400, "body phải là object")
+    raw = data.get("audio") if isinstance(data.get("audio"), dict) else {}
+    try:
+        book_id = int(data.get("book_id") or 0)
+        audio = validate_audio_config({**raw, "tts_options": {}})
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(400, str(exc)) from exc
+    with locked_conn(request) as conn:
+        effects = repository.list_sound_effects(conn) if audio["with_effects"] else []
+        music = scene_music.load_library(conn, None, audio)
+
+    def build() -> tuple[bytes, list[str]] | None:
+        sample = []
+        if effects or music:
+            try:
+                sample = audio_preview.find_scene(book_id or None, effects=effects, music=music)
+            finally:
+                scene_model.release()
+        sample = sample or audio_preview.find_sample(book_id or None)
+        return audio_preview.render(sample, audio, effects=effects, music=music) if sample else None
+
+    result = await asyncio.to_thread(build)
+    if result is None:
+        raise HTTPException(404, "chưa có chunk audio nào để nghe thử - tạo audio một patch trước")
+    wav, notes = result
+    # Header chỉ nhận ASCII nên nhật ký tiếng Việt phải mã hoá.
+    return Response(content=wav, media_type="audio/wav",
+                    headers={"Cache-Control": "no-store", "X-Preview-Notes": quote("\n".join(notes))})
 
 
 @router.post("/books/{book_id}/production-settings-mode")

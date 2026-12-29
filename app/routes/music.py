@@ -17,7 +17,7 @@ from pathlib import Path
 from fastapi import APIRouter, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 
-from app import audio_process, repository
+from app import audio_process, repository, scene_model
 from app.config import settings
 from app.deps import locked_conn
 
@@ -47,12 +47,27 @@ def _probe_duration(file_path: str) -> float | None:
 @router.get("/music/list")
 def list_music_api(request: Request):
     with locked_conn(request) as conn:
-        music_list = repository.list_music(conn)
-    return JSONResponse({"music": [
-        {"id": m.id, "name": m.name, "duration_sec": m.duration_sec,
-         "description": m.description, "license": m.license}
-        for m in music_list
-    ]})
+        music_list, moods = repository.list_music(conn), repository.music_moods(conn)
+    return JSONResponse({
+        "music": [{"id": m.id, "name": m.name, "duration_sec": m.duration_sec, "description": m.description,
+                   "license": m.license, "mood": moods.get(m.id, "")} for m in music_list],
+        # "Trung tính" không có nhạc nên không phải lựa chọn.
+        "moods": [{"value": value, "label": label} for value, label in scene_model.MOOD_LABELS.items() if value != "none"],
+    })
+
+
+@router.post("/music/{music_id}/mood")
+async def update_music_mood(request: Request, music_id: int):
+    """Gắn không khí để bản nhạc được tự chọn làm nền theo cảnh; chuỗi rỗng = thôi dùng."""
+    body = await request.json()
+    mood = str(body.get("mood") or "") if isinstance(body, dict) else ""
+    if mood and (mood == "none" or mood not in scene_model.MOODS):
+        raise HTTPException(status_code=400, detail="không khí không hợp lệ")
+    with locked_conn(request) as conn:
+        if repository.get_music(conn, music_id) is None:
+            raise HTTPException(status_code=404, detail="Không tìm thấy nhạc")
+        repository.set_music_mood(conn, music_id, mood)
+    return {"ok": True}
 
 
 @router.post("/music/upload")

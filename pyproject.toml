@@ -51,6 +51,11 @@ all-tts = [
     "zerotts==0.1.5",
     "onnx>=1.16",
 ]
+# Nhạc nền theo cảnh và hiệu ứng tự đặt (app/scene_model.py). zerotts đã kéo theo cả hai gói.
+scene = [
+    "onnxruntime>=1.17",
+    "tokenizers>=0.20",
+]
 light-tts = [
     "edge-tts>=7.0",
     "gTTS>=2.5",

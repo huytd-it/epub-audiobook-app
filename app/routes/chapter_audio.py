@@ -174,14 +174,17 @@ async def chapter_audio_detail(request: Request, book_id: int, chapter_index: in
         rules = repository.list_replace_rules(conn, book_id)
         opts = get_effective_normalization_options(conn, book)
         audio_config = get_effective_audio_config(conn, book)
+        markers = repository.sound_effect_markers(conn)
         patches = _affected_patches(conn, book_id, [chapter_index])
 
     store = _store(book_id, chapter_index)
     manifest = store.manifest()
     limit = int(manifest.get("max_chars") or audio_config.get("max_chars") or 400)
-    inputs = {"limit": limit, "clean_text": None, "chapters": [chapter], "rules": rules, "opts": opts}
+    inputs = {"limit": limit, "clean_text": None, "chapters": [chapter], "rules": rules, "opts": opts,
+              "effect_markers": markers}
     plan = await asyncio.to_thread(repository.build_chunk_plan_from_inputs, inputs)
-    pauses = audio_merge.build_pause_plan(plan, audio_config["chunk_pause_ms"], audio_config["chapter_pause_ms"])
+    pauses = audio_merge.build_pause_plan(plan, audio_config["chunk_pause_ms"], audio_config["chapter_pause_ms"],
+                                          natural=audio_config["natural_pauses"])
 
     chunks = []
     for index, (item, pause_ms) in enumerate(zip(plan, pauses)):
@@ -320,6 +323,7 @@ async def upload_chapter_chunks(request: Request, book_id: int):
         opts = get_effective_normalization_options(conn, book)
         rules = repository.list_replace_rules(conn, book_id)
         limit = int(get_effective_audio_config(conn, book).get("max_chars") or 400)
+        markers = repository.sound_effect_markers(conn)
         chapters = {}
         busy = set()
         for chapter_index in grouped:
@@ -345,7 +349,8 @@ async def upload_chapter_chunks(request: Request, book_id: int):
                                 "detail": "có patch phủ chương đang tạo audio — chờ xong rồi nạp"})
                 continue
             reports.append(await asyncio.to_thread(
-                upload.install_chapter_chunks, book_id, chapter, opts, rules, limit, files, replace=replace))
+                upload.install_chapter_chunks, book_id, chapter, opts, rules, limit, files,
+                replace=replace, markers=markers))
     finally:
         await form.close()
 

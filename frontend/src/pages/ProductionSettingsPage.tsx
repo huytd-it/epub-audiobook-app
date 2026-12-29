@@ -21,6 +21,7 @@ import {
   presetVoiceOptions,
 } from "@/pages/book-detail/types";
 import { CheckField, Field, TabBar, TtsOptionsFields, fieldClass, selectClass } from "@/pages/book-detail/parts";
+import { AudioFinishFields } from "@/pages/book-detail/AudioFinishFields";
 import { BackgroundPicker } from "@/pages/book-detail/BackgroundPicker";
 import { SubtitleFields } from "@/pages/book-detail/SubtitleFields";
 import { BackgroundCardFields, VideoTextOverlayFields } from "@/pages/book-detail/VideoLayoutFields";
@@ -32,7 +33,7 @@ import { MediaBrowser, MediaEntry } from "@/components/media-browser/MediaBrowse
 type Defaults = ProductionSettings["defaults"];
 
 const GROUPS: { key: ProductionGroup; label: string; hint: string }[] = [
-  { key: "audio", label: "Âm thanh", hint: "TTS model, voice, độ dài chunk, hiệu ứng và khoảng lặng khi ghép." },
+  { key: "audio", label: "Âm thanh", hint: "TTS model, voice, độ dài chunk, hiệu ứng, khoảng lặng và nền ồn khi ghép." },
   { key: "normalization", label: "Chuẩn hóa TTS", hint: "Quy tắc làm sạch văn bản trước khi đọc." },
   { key: "video", label: "Video", hint: "Khung hình, codec, nền, waveform và phụ đề." },
   { key: "youtube", label: "YouTube", hint: "Tiêu đề, description, timeline, tags và playlist." },
@@ -751,6 +752,13 @@ export function ProductionSettingsPage() {
               <TtsOptionsFields model={ttsModels.find((model) => model.id === draft.audio.model_id)}
                 value={draft.audio.tts_options || {}}
                 onChange={(tts_options) => patchGroup("audio", { tts_options })} />
+              <AudioFinishFields
+                value={draft.audio}
+                onChange={(patch) => patchGroup("audio", patch)}
+                chunkPauseMs={draft.audio.chunk_pause_ms}
+                chapterPauseMs={draft.audio.chapter_pause_ms}
+                withEffects={draft.audio.with_effects}
+              />
             </div>
           )}
 

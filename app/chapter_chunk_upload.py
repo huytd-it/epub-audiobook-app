@@ -20,16 +20,20 @@ thay vì qua hàng đợi TTS.
 """
 from __future__ import annotations
 
+import logging
 import re
 from collections.abc import Callable
-from contextlib import AbstractContextManager, nullcontext
+from contextlib import AbstractContextManager
 from typing import BinaryIO
 
 import numpy as np
 import soundfile as sf
 
-from app import audio_merge, chunk_store, repository
+from app import audio_merge, chunk_store, repository, scene_music
+from app.audio_finish import validate_finish
 from app.audio_mastering import level_chunk_loudness
+
+logger = logging.getLogger(__name__)
 
 UPLOAD_ENGINE = "upload"
 _CHAPTER_DIR = re.compile(r"^(\d+)")
@@ -58,10 +62,12 @@ def parse_upload_path(name: str) -> tuple[int, int] | str:
     return chapter_no - 1, int(file_match.group(1))
 
 
-def chapter_plan(chapter, opts, rules, limit: int) -> list[dict]:
-    """Chapter split exactly as a patch plan splits it (same inputs as the Audio tab)."""
+def chapter_plan(chapter, opts, rules, limit: int, markers: frozenset[str] = frozenset()) -> list[dict]:
+    """Chapter split exactly as a patch plan splits it (same inputs as the Audio tab).
+    ``markers`` is repository.sound_effect_markers(): they are not spoken."""
     return repository.build_chunk_plan_from_inputs(
-        {"limit": limit, "clean_text": None, "chapters": [chapter], "rules": rules, "opts": opts})
+        {"limit": limit, "clean_text": None, "chapters": [chapter], "rules": rules, "opts": opts,
+         "effect_markers": markers})
 
 
 def _read_wav(handle: BinaryIO) -> tuple[np.ndarray, int]:
@@ -76,14 +82,14 @@ def _read_wav(handle: BinaryIO) -> tuple[np.ndarray, int]:
 
 def install_chapter_chunks(
     book_id: int, chapter, opts, rules, limit: int,
-    files: dict[int, tuple[str, BinaryIO]], *, replace: bool,
+    files: dict[int, tuple[str, BinaryIO]], *, replace: bool, markers: frozenset[str] = frozenset(),
 ) -> dict:
     """Install one chapter's uploaded chunks (``files``: chunk index -> (label, stream)).
 
     Every file is decoded and checked before anything is written, so a bad file or a
     sample-rate mismatch leaves the chapter store untouched. ``replace`` clears the
     store first; otherwise chunks not in the upload are kept."""
-    plan = chapter_plan(chapter, opts, rules, limit)
+    plan = chapter_plan(chapter, opts, rules, limit, markers)
     report = {
         "chapter_index": chapter.chapter_index,
         "chapter_no": chapter.chapter_index + 1,
@@ -175,6 +181,9 @@ def assemble_patch_from_stores(
         book = repository.get_book(conn, patch.book_id)
         plan_inputs = repository.fetch_patch_chunk_inputs(conn, patch, max_chars=limit)
         audio_config = get_effective_audio_config(conn, book)
+        effects = repository.list_sound_effects(conn) if audio_config.get("with_effects") else []
+        finish = validate_finish(audio_config)
+        music = scene_music.load_library(conn, book, finish)
     plan = repository.build_chunk_plan_from_inputs(plan_inputs)
     if not plan:
         raise ChapterChunkUploadError("patch không có nội dung đọc được")
@@ -200,14 +209,15 @@ def assemble_patch_from_stores(
     if len(sample_rates) != 1:
         raise ChapterChunkUploadError(f"chunk các chương có sample rate lệch nhau {sorted(sample_rates)}")
 
-    pauses = audio_merge.build_pause_plan(plan, audio_config["chunk_pause_ms"], audio_config["chapter_pause_ms"])
+    pauses = audio_merge.build_pause_plan(plan, audio_config["chunk_pause_ms"], audio_config["chapter_pause_ms"],
+                                          natural=finish["natural_pauses"])
     audio_path = repository.get_patch_audio_path(patch.book_id, patch.patch_index)
     audio_path.parent.mkdir(parents=True, exist_ok=True)
-    with_effects = bool(audio_config.get("with_effects"))
     try:
-        with db() if with_effects else nullcontext(None) as conn:
-            merge_patch_audio(conn, plan, [str(cache.path(local)) for cache, local in targets],
-                              frame_counts, sample_rates.pop(), pauses, str(audio_path), with_effects=with_effects)
+        notes = merge_patch_audio(plan, [str(cache.path(local)) for cache, local in targets], frame_counts,
+                                  sample_rates.pop(), pauses, str(audio_path), effects=effects, music=music, finish=finish)
     except audio_merge.AudioTooLongError as exc:
         raise ChapterChunkUploadError(str(exc)) from exc
+    for note in notes:
+        logger.info("%s: %s", audio_path.name, note)
     return str(audio_path), len(plan)

@@ -28,6 +28,7 @@ import sqlite3
 from pathlib import Path
 
 from app import audio_merge
+from app.audio_finish import DEFAULT_FINISH, validate_finish
 from app.config import settings
 from app.normalization import NormalizationOptions
 
@@ -59,6 +60,8 @@ DEFAULT_AUDIO_CONFIG = {
     # a break, and where the chapter-end music fades out (app/music_bed.py).
     "chunk_pause_ms": audio_merge.DEFAULT_CHUNK_PAUSE_MS,
     "chapter_pause_ms": audio_merge.DEFAULT_CHAPTER_PAUSE_MS,
+    # Nền ồn liên tục + nhịp nghỉ tự nhiên, áp lúc ghép patch (app/audio_finish.py).
+    **DEFAULT_FINISH,
 }
 
 MIN_PAUSE_MS = 0
@@ -201,6 +204,7 @@ def validate_audio_config(config) -> dict:
         "tts_options": normalize_tts_options(model_id, config.get("tts_options")),
         "chunk_pause_ms": validate_pause_ms(config.get("chunk_pause_ms"), audio_merge.DEFAULT_CHUNK_PAUSE_MS),
         "chapter_pause_ms": validate_pause_ms(config.get("chapter_pause_ms"), audio_merge.DEFAULT_CHAPTER_PAUSE_MS),
+        **validate_finish(config),
     }
 
 
@@ -689,6 +693,7 @@ def get_effective_audio_config(conn: sqlite3.Connection, book) -> dict:
         "tts_options": normalize_tts_options(model_id, stored.get("tts_options")),
         "chunk_pause_ms": validate_pause_ms(stored.get("chunk_pause_ms"), audio_merge.DEFAULT_CHUNK_PAUSE_MS),
         "chapter_pause_ms": validate_pause_ms(stored.get("chapter_pause_ms"), audio_merge.DEFAULT_CHAPTER_PAUSE_MS),
+        **validate_finish(stored),
     }
 
 
@@ -877,7 +882,8 @@ def _apply_values_to_book(conn: sqlite3.Connection, book, group: str, values: di
         save_book_audio_section(conn, book.id, chunk_pause_ms=audio["chunk_pause_ms"],
                                 chapter_pause_ms=audio["chapter_pause_ms"],
                                 tts_options=audio["tts_options"],
-                                dialogue_voice_id=audio["dialogue_voice_id"])
+                                dialogue_voice_id=audio["dialogue_voice_id"],
+                                **validate_finish(audio))
         conn.commit()
         set_book_group_mode_db(conn, book.id, "audio", "custom")
         return

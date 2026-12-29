@@ -8,7 +8,8 @@ from pathlib import Path
 
 import soundfile as sf
 
-from app import audio_merge, chunk_store, repository
+from app import audio_merge, chunk_store, repository, scene_music
+from app.audio_finish import validate_finish
 from app.audio_info import audio_info
 from app.audio_mastering import normalize_wav_in_place
 from app.config import settings
@@ -39,6 +40,8 @@ def _synth_with_retries(engine, text: str, voice: str | None) -> bytes:
 
 
 def handle(ctx) -> dict:
+    from app.jobqueue.handlers.audiobook_tts import audio_seconds, build_mixer, finalize_book_if_ready
+    from app.production_defaults import get_effective_audio_config
     from app.tts_engine import normalize_tt_payload
 
     payload = normalize_tt_payload(ctx.job.payload, default_engine=settings.light_tts_backend)
@@ -139,17 +142,27 @@ def handle(ctx) -> dict:
     audio_path.parent.mkdir(parents=True, exist_ok=True)
     audio_path = str(audio_path)
     chunk_paths = [str(cache.path(local)) for cache, local in targets]
+    book = repository.get_book(ctx.conn, book_id)
+    finish = validate_finish(get_effective_audio_config(ctx.conn, book))
     pauses = audio_merge.build_pause_plan(
-        plan, payload["chunk_pause_ms"], payload["chapter_pause_ms"])
+        plan, payload["chunk_pause_ms"], payload["chapter_pause_ms"], natural=finish["natural_pauses"])
+    infos = [sf.info(path) for path in chunk_paths]
+    frame_counts = [info.frames for info in infos]
+    mix = build_mixer(plan, chunk_paths, frame_counts, infos[0].samplerate, pauses,
+                      effects=repository.list_sound_effects(ctx.conn) if with_effects else [],
+                      music=scene_music.load_library(ctx.conn, book, finish),
+                      finish=finish, seed=audio_path)
     try:
         audio_merge.concat_wavs(chunk_paths, audio_path, pause_ms=pauses,
-                                max_seconds=audio_merge.YOUTUBE_MAX_SECONDS)
+                                max_seconds=audio_merge.YOUTUBE_MAX_SECONDS, mixer=mix.mixer)
     except audio_merge.AudioTooLongError as exc:
         repository.mark_patch_failed(ctx.conn, patch_id, str(exc))
         ctx.emit({"type": "error", "message": str(exc)})
         raise JobFatalError(str(exc)) from exc
-    _finish_patch_audio(ctx, plan, chunk_paths, audio_path, patch_id, with_effects, pauses)
-    from app.jobqueue.handlers.audiobook_tts import audio_seconds, finalize_book_if_ready
+    scene_music.write_credits(audio_path, mix.cues)
+    for note in mix.notes:
+        ctx.log(note)
+    _finish_patch_audio(ctx, plan, frame_counts, audio_path, patch_id, pauses)
     final_path = finalize_book_if_ready(ctx, book_id)
     ctx.emit({"type": "done", "saved": True, "complete": True, "ok": ok_count, "failed": 0})
     ctx.progress(total, total, phase="done")
@@ -157,13 +170,9 @@ def handle(ctx) -> dict:
             "audio_seconds": audio_seconds(audio_path), "final_audio_path": final_path}
 
 
-def _finish_patch_audio(ctx, plan, chunk_paths, audio_path, patch_id, with_effects, pauses) -> None:
-    if with_effects:
-        from app.routes.text_studio import _mix_effects
-        mixed = _mix_effects(Path(audio_path).read_bytes(), "\n\n".join(i["text"] for i in plan), ctx.conn)
-        Path(audio_path).write_bytes(mixed)
+def _finish_patch_audio(ctx, plan, frame_counts, audio_path, patch_id, pauses) -> None:
     normalize_wav_in_place(audio_path)
     info = audio_info(audio_path)
-    chapters, _ = audio_merge.build_chapter_marks(plan, [sf.info(p).frames for p in chunk_paths], info.samplerate, pauses)
+    chapters, _ = audio_merge.build_chapter_marks(plan, frame_counts, info.samplerate, pauses)
     audio_merge.try_write_timeline(Path(audio_path).with_suffix(".timeline.json"), info.samplerate, chapters, info.frames)
     repository.mark_patch_done(ctx.conn, patch_id, audio_path)

@@ -95,6 +95,7 @@ def _table_order() -> list[str]:
         "drive_oauth_client",
         "drive_sync_target",
         "app_state",
+        "music_mood",
         "music",
         "book",
         "automation_settings",

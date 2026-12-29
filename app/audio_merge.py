@@ -11,6 +11,7 @@ from pathlib import Path
 import numpy as np
 import soundfile as sf
 
+from app.audio_finish import PatchMixer, fade_edges, natural_pause
 from app.audio_info import audio_info, read_blocks, wav_format
 
 logger = logging.getLogger(__name__)
@@ -53,16 +54,20 @@ def pause_frame_count(pauses: list[int], sample_rate: int) -> int:
 
 def build_pause_plan(
     plan: list[dict], chunk_pause_ms: int = DEFAULT_CHUNK_PAUSE_MS,
-    chapter_pause_ms: int = DEFAULT_CHAPTER_PAUSE_MS,
+    chapter_pause_ms: int = DEFAULT_CHAPTER_PAUSE_MS, *, natural: bool = False,
 ) -> list[int]:
     """Gap in ms to insert *before* each chunk; the first is always 0.
 
     A chunk that opens a chapter gets the longer chapter pause, every other
     chunk the normal one. Text Studio plans carry no chapter markers, so they
-    come back uniform - exactly the old behaviour.
+    come back uniform - exactly the old behaviour. ``natural`` lets the pauses
+    inside a chapter breathe with the text (see audio_finish.natural_pause).
     """
     return [
-        0 if index == 0 else (chapter_pause_ms if item.get("is_chapter_start") else chunk_pause_ms)
+        0 if index == 0
+        else chapter_pause_ms if item.get("is_chapter_start")
+        else natural_pause(chunk_pause_ms, plan[index - 1]["text"], item["text"]) if natural
+        else chunk_pause_ms
         for index, item in enumerate(plan)
     ]
 
@@ -85,13 +90,14 @@ def resolve_pauses(pause_ms, count: int) -> list[int]:
 
 def concat_chunks_to_wav(
     chunks: list[np.ndarray], sample_rate: int, out_path: str, pause_ms=0,
-    *, max_seconds: float | None = None,
+    *, max_seconds: float | None = None, mixer: PatchMixer | None = None,
 ) -> None:
     """Small scale (tens of chunks, seconds each) - safe to hold in memory.
 
     ``pause_ms`` is either one uniform gap or a per-chunk plan (see
     :func:`resolve_pauses`). A result longer than ``max_seconds`` raises
-    AudioTooLongError before anything is written.
+    AudioTooLongError before anything is written. ``mixer`` adds the noise bed and
+    effects (see app/audio_finish.py).
     """
     if chunks:
         channel_shape = None
@@ -111,8 +117,12 @@ def concat_chunks_to_wav(
             frames = round(sample_rate * pauses[i] / 1000)
             if frames:
                 parts.append(np.zeros((frames,) + chunks[0].shape[1:], dtype=chunks[0].dtype))
-            parts.append(chunk)
+            parts.append(fade_edges(chunk, 0, len(chunk), mixer.edge_fade) if mixer else chunk)
         audio = np.concatenate(parts)
+        if mixer:
+            # Từng khối: bộ trộn cần vài mảng tạm to bằng khối nó nhận.
+            for start in range(0, len(audio), _BLOCK_FRAMES):
+                audio[start:start + _BLOCK_FRAMES] = mixer(audio[start:start + _BLOCK_FRAMES], start)
     else:
         audio = np.zeros(0, dtype=np.float32)
     channels = audio.shape[1] if audio.ndim > 1 else 1
@@ -120,33 +130,43 @@ def concat_chunks_to_wav(
 
 
 def concat_wavs(input_paths: list[str], out_path: str, pause_ms=0, *,
-                max_seconds: float | None = None) -> None:
+                max_seconds: float | None = None, mixer: PatchMixer | None = None) -> None:
     """Stream ``input_paths`` into one WAV (RF64 past the 4 GiB RIFF limit).
 
     A result longer than ``max_seconds`` raises AudioTooLongError before
-    ``out_path`` is touched."""
+    ``out_path`` is touched. ``mixer`` adds the noise bed and effects to every block
+    written, pauses included (see app/audio_finish.py)."""
     if not input_paths:
         raise ValueError("no input paths to merge")
     headers = []
-    total_frames = 0
+    lengths = []
     for path in input_paths:
         info = audio_info(path)
         headers.append((info.samplerate, info.channels))
-        total_frames += info.frames
+        lengths.append(info.frames)
     sample_rate, channels = headers[0]
     if any(header != (sample_rate, channels) for header in headers[1:]):
         raise ValueError("input samplerate/channels mismatch")
     pauses = resolve_pauses(pause_ms, len(input_paths))
-    total_frames += pause_frame_count(pauses, sample_rate)
+    total_frames = sum(lengths) + pause_frame_count(pauses, sample_rate)
     ensure_max_duration(total_frames, sample_rate, max_seconds)
+    position = 0
+
+    def write(block: np.ndarray) -> None:
+        nonlocal position
+        out_f.write(mixer(block, position) if mixer else block)
+        position += len(block)
+
     with sf.SoundFile(out_path, mode="w", samplerate=sample_rate, channels=channels, subtype="PCM_16",
                       format=wav_format(total_frames, channels)) as out_f:
         for index, path in enumerate(input_paths):
             pause_frames = round(sample_rate * pauses[index] / 1000)
             if pause_frames:
-                out_f.write(np.zeros((pause_frames, channels), dtype=np.float32) if channels > 1 else np.zeros(pause_frames, dtype=np.float32))
+                write(np.zeros((pause_frames, channels), dtype=np.float32) if channels > 1 else np.zeros(pause_frames, dtype=np.float32))
+            read = 0
             for block in read_blocks(path, _BLOCK_FRAMES):
-                out_f.write(block)
+                write(fade_edges(block, read, lengths[index], mixer.edge_fade) if mixer else block)
+                read += len(block)
 
 
 def build_chapter_marks(

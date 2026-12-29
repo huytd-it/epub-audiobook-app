@@ -346,6 +346,24 @@ export type KaggleExportConfig = {
   /** 0 = tự chọn tài khoản Kaggle đang rảnh. */
   kaggle_account_id: number;
 };
+/** Lớp hoàn thiện áp lúc ghép patch (app/audio_finish.py). */
+export type AudioFinish = {
+  noise_color: "off" | "white" | "pink" | "brown";
+  /** RMS của nền, dBFS (-70..-40). */
+  noise_level_db: number;
+  natural_pauses: boolean;
+  /** Nhạc nền tự chọn theo không khí từng cảnh (app/scene_music.py). */
+  auto_music: boolean;
+  /** Nhạc thấp hơn giọng đọc bao nhiêu dB (-36..-12). */
+  music_level_db: number;
+};
+export const DEFAULT_AUDIO_FINISH: AudioFinish = {
+  noise_color: "white",
+  noise_level_db: -56,
+  natural_pauses: true,
+  auto_music: false,
+  music_level_db: -22,
+};
 export type ProductionMode = "inherit" | "custom";
 export type ProductionSettings = {
   schema_version: number;
@@ -363,7 +381,7 @@ export type ProductionSettings = {
       chunk_pause_ms: number;
       /** Khoảng lặng (ms) chèn trước chunk mở đầu một chương mới. */
       chapter_pause_ms: number;
-    };
+    } & AudioFinish;
     normalization: NormalizationSettings;
     video: VideoConfig;
     youtube: YouTubeConfig;
@@ -827,6 +845,8 @@ export type AudioSettings = {
   /** Chỉ dùng cho cấu hình TTS của sách (export không có khoảng lặng riêng). */
   chunkPauseMs?: string;
   chapterPauseMs?: string;
+  /** Nền ồn + nhịp nghỉ, cũng chỉ cho cấu hình của sách. */
+  finish?: AudioFinish;
   /** Tùy chọn Export Colab / Kaggle (lấy từ nhóm kaggle trong Cấu hình mặc định). */
   autoCreateVideo?: boolean;
   autoUploadYoutube?: boolean;

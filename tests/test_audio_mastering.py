@@ -39,15 +39,6 @@ def test_measure_loudness_parses_ffmpeg_json(monkeypatch, tmp_path):
     assert measured.input_lra == 4.8
 
 
-def test_measured_filter_is_linear_two_pass():
-    measured = audio_mastering.LoudnessMeasurement(-23.3, -1.1, 4.8, -33.4, -0.1)
-    chain = audio_mastering.loudnorm_filter(measured, sample_rate=24_000, dither=True)
-    assert "measured_I=-23.3" in chain
-    assert "measured_TP=-1.1" in chain
-    assert "linear=true" in chain
-    assert "dither_method=triangular_hp" in chain
-
-
 def test_invalid_or_silent_measurement_is_rejected():
     payload = json.dumps({
         "input_i": "-inf",

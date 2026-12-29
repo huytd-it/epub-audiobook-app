@@ -209,14 +209,14 @@ def test_model_config_change_invalidates_chunks_and_restarts_at_zero(tmp_path, m
     engine.config_fingerprint = lambda: state["cfg"]
     monkeypatch.setattr(audiobook_tts, "get_engine", lambda *a, **k: engine)
 
-    ctx, job_id = _ctx(conn, patch_id=patch_id)
+    ctx, job_id = _ctx(conn, patch_id=patch_id, tts_engine="edge-tts")
     audiobook_tts.handle(ctx)
     first_calls = len(engine.calls)
     store.finish(conn, job_id, result={})
 
     # Same model/config + text => resume, nothing regenerated.
     repository._update_status(conn, "patch", patch_id, status="pending")
-    ctx2, job_id2 = _ctx(conn, patch_id=patch_id)
+    ctx2, job_id2 = _ctx(conn, patch_id=patch_id, tts_engine="edge-tts")
     audiobook_tts.handle(ctx2)
     assert len(engine.calls) == first_calls
     store.finish(conn, job_id2, result={})
@@ -224,7 +224,7 @@ def test_model_config_change_invalidates_chunks_and_restarts_at_zero(tmp_path, m
     # Model/config fingerprint changed => stale chunks wiped, restart at zero.
     state["cfg"] = "b"
     repository._update_status(conn, "patch", patch_id, status="pending")
-    ctx3, _ = _ctx(conn, patch_id=patch_id)
+    ctx3, _ = _ctx(conn, patch_id=patch_id, tts_engine="edge-tts")
     audiobook_tts.handle(ctx3)
     assert len(engine.calls) > first_calls
 

@@ -15,6 +15,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
+from app import sound_effects
 from app.audio_merge import YOUTUBE_MAX_SECONDS, cleanup_chunk_dir
 from app.chunk_store import (
     ChunkStore, get_book_chapters_dir, get_chapter_chunk_dir, remap_chapter_stores, resolve_plan_chunks,
@@ -1830,13 +1831,16 @@ def fetch_patch_chunk_inputs(
     whole patch text, and running it under the lock stalls every other request.
     """
     limit = max_chars or patch.max_chars or _TTS_MAX_CHARS
+    markers = sound_effect_markers(conn)
     if patch.clean_text:
-        return {"limit": limit, "clean_text": patch.clean_text, "dialogue_aware": dialogue_aware}
+        return {"limit": limit, "clean_text": patch.clean_text, "dialogue_aware": dialogue_aware,
+                "effect_markers": markers}
     book = get_book(conn, patch.book_id)
     return {
         "limit": limit,
         "clean_text": None,
         "dialogue_aware": dialogue_aware,
+        "effect_markers": markers,
         "chapters": get_chapters_in_range(conn, patch.book_id, patch.chapter_start, patch.chapter_end),
         "rules": list_replace_rules(conn, patch.book_id),
         "opts": get_effective_normalization_options(conn, book) if book else NormalizationOptions(),
@@ -1881,17 +1885,26 @@ def build_chunk_plan_from_inputs(inputs: dict) -> list[dict]:
     """Pure-CPU half of build_patch_chunk_plan: touches no database.
 
     Mỗi item mang thêm ``kind`` ("narration" | "dialogue") để bước tổng hợp chọn
-    giọng đọc theo từng chunk (xem app/chunker.split_into_tts_chunk_items)."""
+    giọng đọc theo từng chunk (xem app/chunker.split_into_tts_chunk_items).
+
+    Marker hiệu ứng có trong thư viện (``inputs["effect_markers"]``) bị gỡ khỏi phần
+    đọc; chunk chứa nó mang ``effects`` = [(khoá marker, vị trí)] cho bước ghép."""
     limit = inputs["limit"]
     dialogue_aware = inputs.get("dialogue_aware", True)
+    known_markers = inputs.get("effect_markers") or frozenset()
+
+    def split(text: str) -> list[dict]:
+        text, markers = sound_effects.strip_markers(text, known_markers)
+        chunks = [item for item in split_into_tts_chunk_items(
+            text, max_chars=limit, dialogue_aware=dialogue_aware
+        ) if has_speakable_text(item["text"])]
+        sound_effects.attach_markers(chunks, text, markers)
+        return chunks
+
     if inputs["clean_text"]:
         return [
-            {"text": item["text"], "kind": item["kind"], "chapter_index": None,
-             "chapter_title": None, "is_chapter_start": False}
-            for item in split_into_tts_chunk_items(
-                inputs["clean_text"], max_chars=limit, dialogue_aware=dialogue_aware
-            )
-            if has_speakable_text(item["text"])
+            {**item, "chapter_index": None, "chapter_title": None, "is_chapter_start": False}
+            for item in split(inputs["clean_text"])
         ]
     chapters, rules, opts = inputs["chapters"], inputs["rules"], inputs["opts"]
     plan = []
@@ -1901,14 +1914,11 @@ def build_chunk_plan_from_inputs(inputs: dict) -> list[dict]:
         text = prepare_chapter_tts_text(chapter, opts, rules)
         if not has_speakable_text(text):
             continue
-        chunks = [item for item in split_into_tts_chunk_items(
-            text, max_chars=limit, dialogue_aware=dialogue_aware
-        ) if has_speakable_text(item["text"])]
+        chunks = split(text)
         normalized_title = _normalize_chapter_title_for_plan(chapter.title, opts, rules, getattr(chapter, "chapter_no", None))
         for i, chunk in enumerate(chunks):
             plan.append({
-                "text": chunk["text"],
-                "kind": chunk["kind"],
+                **chunk,
                 "chapter_index": chapter.chapter_index,
                 "chapter_title": normalized_title,
                 "is_chapter_start": i == 0,
@@ -3724,8 +3734,28 @@ def update_music_metadata(conn: sqlite3.Connection, music_id: int, description: 
     return cur.rowcount > 0
 
 
+def music_moods(conn: sqlite3.Connection) -> dict[int, str]:
+    return {row["music_id"]: row["mood"] for row in conn.execute("SELECT music_id, mood FROM music_mood")}
+
+
+def set_music_mood(conn: sqlite3.Connection, music_id: int, mood: str) -> None:
+    """Gắn không khí cho bản nhạc; chuỗi rỗng = không dùng làm nhạc nền theo cảnh."""
+    if mood:
+        conn.execute("INSERT OR REPLACE INTO music_mood (music_id, mood) VALUES (?, ?)", (music_id, mood))
+    else:
+        conn.execute("DELETE FROM music_mood WHERE music_id = ?", (music_id,))
+    conn.commit()
+
+
+def list_scene_music(conn: sqlite3.Connection) -> list[dict]:
+    """Các bản nhạc đã gắn không khí, cho app/scene_music.py chọn."""
+    return [dict(row) for row in conn.execute(
+        "SELECT music.*, music_mood.mood FROM music JOIN music_mood ON music_mood.music_id = music.id ORDER BY music.id")]
+
+
 def delete_music(conn: sqlite3.Connection, music_id: int) -> bool:
     conn.execute("UPDATE book SET music_id = NULL WHERE music_id = ?", (music_id,))
+    conn.execute("DELETE FROM music_mood WHERE music_id = ?", (music_id,))
     cur = conn.execute("DELETE FROM music WHERE id = ?", (music_id,))
     conn.commit()
     return cur.rowcount > 0
@@ -3892,26 +3922,38 @@ def list_sound_effects(conn: sqlite3.Connection, book_id: int | None = None) -> 
     return [dict(r) for r in rows]
 
 
+def sound_effect_markers(conn: sqlite3.Connection) -> frozenset[str]:
+    """Khoá marker của thư viện - những gì bước lập chunk gỡ khỏi văn bản đọc."""
+    return frozenset(filter(None, (sound_effects.marker_key(row["marker"])
+                                   for row in conn.execute("SELECT marker FROM sound_effect"))))
+
+
 def get_sound_effect(conn: sqlite3.Connection, effect_id: int) -> dict | None:
     row = conn.execute("SELECT * FROM sound_effect WHERE id = ?", (effect_id,)).fetchone()
     return dict(row) if row else None
 
 
-def create_sound_effect(conn: sqlite3.Connection, book_id: int | None, marker: str, file_path: str, description: str = "") -> int:
+def create_sound_effect(conn: sqlite3.Connection, book_id: int | None, marker: str, file_path: str,
+                        description: str = "", triggers: str = "", gain_db: float = 0.0) -> int:
     now = _now()
     cur = conn.execute(
-        "INSERT INTO sound_effect (marker, file_path, description, created_at) VALUES (?, ?, ?, ?)",
-        (marker, file_path, description, now),
+        "INSERT INTO sound_effect (marker, file_path, description, triggers, gain_db, created_at) "
+        "VALUES (?, ?, ?, ?, ?, ?)",
+        (marker, file_path, description, triggers, gain_db, now),
     )
     conn.commit()
     return cur.lastrowid
 
 
-def update_sound_effect(conn: sqlite3.Connection, effect_id: int, marker: str, description: str) -> None:
-    conn.execute(
-        "UPDATE sound_effect SET marker = ?, description = ? WHERE id = ?",
-        (marker, description, effect_id),
-    )
+def update_sound_effect(conn: sqlite3.Connection, effect_id: int, marker: str, description: str,
+                        triggers: str, gain_db: float) -> None:
+    """Mô tả và âm lượng là của riêng clip; marker và cụm từ dùng chung cho mọi biến thể
+    (các dòng cùng marker), nên sửa một là sửa cả nhóm."""
+    row = conn.execute("SELECT marker FROM sound_effect WHERE id = ?", (effect_id,)).fetchone()
+    if row is None:
+        return
+    conn.execute("UPDATE sound_effect SET description = ?, gain_db = ? WHERE id = ?", (description, gain_db, effect_id))
+    conn.execute("UPDATE sound_effect SET marker = ?, triggers = ? WHERE marker = ?", (marker, triggers, row["marker"]))
     conn.commit()
 
 
@@ -3923,7 +3965,9 @@ def delete_sound_effect(conn: sqlite3.Connection, effect_id: int) -> None:
 def build_patch_metadata_context(conn: sqlite3.Connection, book: Book, patch: Patch) -> dict:
     """Database facts the generated YouTube description needs: the chapters this
     patch actually speaks, the first of them (its excerpt opens the description),
-    and the background track whose licence must be credited."""
+    and the background tracks whose licences must be credited."""
+    from app import scene_music
+
     chapters = get_chapters_in_range(conn, patch.book_id, patch.chapter_start, patch.chapter_end)
     music = get_music(conn, book.music_id) if book.music_id else None
     first = next((ch for ch in chapters if not ch.is_excluded and (ch.text or "").strip()), None)
@@ -3931,6 +3975,7 @@ def build_patch_metadata_context(conn: sqlite3.Connection, book: Book, patch: Pa
         "chapter_titles": [ch.title for ch in chapters if not ch.is_excluded and ch.title],
         "first_chapter": {"title": first.title, "text": first.text} if first else None,
         "music": {"name": music.name, "description": music.description, "license": music.license} if music else None,
+        "scene_music": scene_music.read_credits(get_patch_audio_path(patch.book_id, patch.patch_index)),
     }
 
 

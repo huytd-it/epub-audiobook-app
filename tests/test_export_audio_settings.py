@@ -72,6 +72,11 @@ def test_saved_export_audio_settings_do_not_change_local_config(tmp_path, monkey
         "chunk_pause_ms": 300,
         "chapter_pause_ms": 1500,
         "tts_options": {},
+        "noise_color": "white",
+        "noise_level_db": -56,
+        "natural_pauses": True,
+        "auto_music": False,
+        "music_level_db": -22,
     }
 
 

@@ -55,6 +55,8 @@ const SECTION_DEFS: Partial<Record<ProductionGroup, { label: string; match: (key
     { label: "TTS model, voice & tuỳ chọn model", match: (k) => ["model_id", "voice_id", "tts_options"].includes(k) },
     { label: "Độ dài chunk & hiệu ứng", match: (k) => k === "max_chars" || k === "with_effects" },
     { label: "Khoảng lặng khi ghép", match: (k) => k.endsWith("_pause_ms") },
+    { label: "Nền ồn & nhịp nghỉ tự nhiên", match: (k) => k.startsWith("noise_") || k === "natural_pauses" },
+    { label: "Nhạc nền theo cảnh", match: (k) => k === "auto_music" || k === "music_level_db" },
   ],
   kaggle: [
     { label: "TTS model & voice", match: (k) => ["model_id", "voice_id"].includes(k) },

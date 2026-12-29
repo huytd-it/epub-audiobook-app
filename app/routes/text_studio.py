@@ -12,13 +12,12 @@ import time
 import uuid
 from pathlib import Path
 
-import numpy as np
 import soundfile as sf
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse
 from starlette.responses import FileResponse, Response, StreamingResponse
 
-from app import audio_merge, chunk_store, repository, text_analysis
+from app import audio_finish, audio_merge, chunk_store, repository, scene_model, sound_effects, text_analysis
 from app.config import settings
 from app.deps import locked_conn
 from app.light_tts import _BACKENDS, LightTTSEngine, _check_backend, list_voices
@@ -27,10 +26,6 @@ from app.production_defaults import get_effective_audio_config
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
-
-# Same inter-chunk gap the worker merges with, so LightTTS audio (and the chapter
-# timeline derived from it) lines up with worker-produced patches.
-_CHUNK_PAUSE_MS = 300
 
 
 def _require_patch(conn, book_id: int, patch_id: int):
@@ -44,64 +39,22 @@ def _sse(payload: dict) -> str:
     return f"data: {json.dumps(payload)}\n\n"
 
 
-def _mix_effects(wav_bytes: bytes, text: str, conn) -> bytes:
-    """Overlay sound-effect clips onto synthesized speech at the marker positions.
-
-    Placement is proportional (marker offset / text length), which is all we can do
-    without word timings. Returns the input untouched whenever anything doesn't line
-    up — no markers, no matching library entry, a sample-rate mismatch — so a bad
-    effect can never corrupt the speech."""
-    markers_found: list[tuple[int, str]] = []
-    for pattern in text_analysis._EFFECT_PATTERNS:
-        for match in pattern.finditer(text):
-            markers_found.append((match.start(), match.group(1 if match.lastindex else 0)))
-    if not markers_found:
-        return wav_bytes
-
-    effect_map: dict[str, dict] = {}
-    for effect in repository.list_sound_effects(conn):
-        effect_map.setdefault(effect["marker"].strip().lower(), effect)
-    if not effect_map:
-        return wav_bytes
-
+def _mix_effects(wav_bytes: bytes, text: str, markers: list, effects: list[dict]) -> bytes:
+    """Đoạn nghe thử với hiệu ứng, đặt bằng đúng code của bước ghép patch."""
+    audio, rate = sf.read(io.BytesIO(wav_bytes), dtype="float32")
+    if audio.ndim > 1:
+        audio = audio.mean(axis=1)
     try:
-        tts_data, tts_sr = sf.read(io.BytesIO(wav_bytes))
-    except Exception:
+        placed = sound_effects.plan_effects(
+            [{"text": text, "effects": markers}], [audio], [len(audio)], rate, [0], effects)
+    finally:
+        scene_model.release()
+    if not placed.clips:
         return wav_bytes
-    if tts_data.ndim > 1:
-        tts_data = tts_data.mean(axis=1)
-    mixed = tts_data.astype(np.float64)
-    text_len = len(text)
-
-    for position, raw_marker in markers_found:
-        effect = effect_map.get(raw_marker.strip().lower())
-        if effect is None:
-            continue
-        effect_path = effect.get("file_path", "")
-        if not effect_path or not Path(effect_path).exists():
-            continue
-        try:
-            eff_data, eff_sr = sf.read(effect_path)
-        except Exception:
-            continue
-        if eff_sr != tts_sr:
-            continue
-        if eff_data.ndim > 1:
-            eff_data = eff_data.mean(axis=1)
-        ratio = position / text_len if text_len > 0 else 0
-        start = int(ratio * len(mixed))
-        end = min(start + len(eff_data), len(mixed))
-        if end - start <= 0:
-            continue
-        mixed[start:end] += eff_data[: end - start]
-
-    peak = np.max(np.abs(mixed))
-    if peak > 1.0:
-        mixed = mixed / peak
-
-    out_buf = io.BytesIO()
-    sf.write(out_buf, mixed, tts_sr, format="WAV")
-    return out_buf.getvalue()
+    mixer = audio_finish.PatchMixer(rate, len(audio), None, placed.clips)
+    out = io.BytesIO()
+    sf.write(out, mixer(audio, 0), rate, format="WAV")
+    return out.getvalue()
 
 
 def _synth_chunk_with_retries(engine: LightTTSEngine, chunk_text: str, voice: str | None = None) -> bytes:
@@ -393,7 +346,8 @@ def completed_chunks_preview(request: Request, book_id: int, patch_id: int):
         inputs = {**inputs, "limit": requested_max_chars}
     plan = repository.build_chunk_plan_from_inputs(inputs)
     targets = chunk_store.resolve_plan_chunks(book_id, repository.get_patch_chunk_dir(book_id, patch.patch_index), plan)
-    pauses = audio_merge.build_pause_plan(plan, audio_config["chunk_pause_ms"], audio_config["chapter_pause_ms"])
+    pauses = audio_merge.build_pause_plan(plan, audio_config["chunk_pause_ms"], audio_config["chapter_pause_ms"],
+                                          natural=audio_config["natural_pauses"])
     completed = []
     for index, (item, pause_ms, (cache, local)) in enumerate(zip(plan, pauses, targets)):
         chapter_index = item.get("chapter_index")
@@ -419,6 +373,8 @@ async def preview_paragraph(request: Request, book_id: int, patch_id: int):
 
     with locked_conn(request) as conn:
         _require_patch(conn, book_id, patch_id)
+        text, markers = sound_effects.strip_markers(text, repository.sound_effect_markers(conn))
+        effects = repository.list_sound_effects(conn) if with_effects else []
         try:
             engine = LightTTSEngine(
                 backend=body.get("tts_engine") or body.get("backend") or settings.light_tts_backend,
@@ -430,8 +386,8 @@ async def preview_paragraph(request: Request, book_id: int, patch_id: int):
             wav_bytes, _ = await asyncio.to_thread(engine.synthesize_to_wav_bytes, text, body.get("voice") or None)
         except Exception as exc:  # noqa: BLE001 - surfaced to the client
             raise HTTPException(status_code=500, detail=f"TTS synthesis failed: {exc}")
-        if with_effects:
-            wav_bytes = _mix_effects(wav_bytes, text, conn)
+        if effects:
+            wav_bytes = await asyncio.to_thread(_mix_effects, wav_bytes, text, markers, effects)
 
     return Response(content=wav_bytes, media_type="audio/wav")
 
@@ -573,33 +529,3 @@ async def generate_selected_tts(request: Request, book_id: int):
         )
     return {"queued": queued, "auto_create_video": auto_create_video,
             "auto_upload_youtube": auto_upload_youtube, "retry_count": retry_count}
-
-
-def _finish_patch_audio(
-    plan: list[dict],
-    chunk_paths: list[str],
-    audio_path: str,
-    patch_id: int,
-    with_effects: bool,
-    conn,
-    db_lock,
-) -> None:
-    """Post-merge steps shared by every LightTTS entry point: chapter timeline sidecar,
-    optional effect mixing, and marking the patch done. Blocking — call off-thread."""
-    info = sf.info(audio_path)
-    chapters, _ = audio_merge.build_chapter_marks(
-        plan, [sf.info(path).frames for path in chunk_paths], info.samplerate, _CHUNK_PAUSE_MS,
-    )
-    audio_merge.try_write_timeline(
-        Path(audio_path).with_suffix(".timeline.json"), info.samplerate, chapters, info.frames,
-    )
-
-    if with_effects:
-        merged = Path(audio_path).read_bytes()
-        with db_lock:
-            mixed = _mix_effects(merged, "\n\n".join(item["text"] for item in plan), conn)
-        Path(audio_path).write_bytes(mixed)
-
-    with db_lock:
-        repository.mark_patch_done(conn, patch_id, audio_path)
-

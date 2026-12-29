@@ -413,6 +413,28 @@ python scripts/test_merge_and_video.py
 python scripts/test_worker.py
 ```
 
+### 🎼 Nhạc nền theo cảnh & hiệu ứng tự đặt
+
+Lúc ghép patch, một model nhỏ (Laya tinh chỉnh cho truyện tiếng Việt, ONNX trên CPU) đọc từng đoạn rồi quyết định: đoạn này hợp nhạc buồn, vui, căng thẳng, hành động… hay để trống, và chỗ khớp cụm từ có thật là một tiếng động không. Nhạc và hiệu ứng chỉ được trộn vào bản ghép; chunk đã lưu giữ nguyên, nên đổi ý thì ghép lại là xong.
+
+- Bật ở *Cấu hình → Âm thanh*: `Nhạc nền theo cảnh` và `Thêm hiệu ứng âm thanh`. Nút *Nghe thử* tìm một cảnh thật để ghép thử.
+- Kho nhạc: mỗi bản có một *không khí*, sửa ở trang Nhạc. Giấy phép của bản đã dùng tự vào mô tả YouTube.
+- Kho hiệu ứng: nhiều clip cùng marker là biến thể, phát luân phiên.
+
+Dựng lại dữ liệu (cần `.venv-laya` có `laya`, `torch`, `transformers`, `onnx`):
+
+```powershell
+# Hiệu ứng CC0 từ Freesound, nhạc CC BY 4.0 của Kevin MacLeod → data/sound_library
+.venv-laya/Scripts/python -I scripts/build_sound_library.py index    # rồi fetch, rồi pick
+.venv-laya/Scripts/python -I scripts/build_music_library.py
+.venv/Scripts/python scripts/import_sound_library.py --effects --music
+
+# Model: data/scene_model → data/models/scene
+.venv/Scripts/python scripts/scene_model/sample.py                   # lấy mẫu, sau đó gắn nhãn
+.venv/Scripts/python scripts/scene_model/kaggle_train.py push        # rồi wait; hoặc train.py trên máy
+.venv-laya/Scripts/python scripts/scene_model/export.py
+```
+
 ---
 
 ## ⚙️ Cấu hình tham chiếu

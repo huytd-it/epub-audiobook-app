@@ -22,6 +22,7 @@ import {
 import {
   AudioSettings,
   ConfigTab,
+  DEFAULT_AUDIO_FINISH,
   MusicMixState,
   NormalizationSettings,
   TitleNormalizePreview,
@@ -34,6 +35,7 @@ import {
   errorText,
 } from "./types";
 import { CheckField, Field, TabBar, TtsOptionsFields, checkboxClass, fieldClass, selectClass } from "./parts";
+import { AudioFinishFields } from "./AudioFinishFields";
 import { BackgroundPicker } from "./BackgroundPicker";
 import { SubtitleFields } from "./SubtitleFields";
 import { BackgroundCardFields, VideoTextOverlayFields } from "./VideoLayoutFields";
@@ -632,6 +634,7 @@ export function ConfigDialog({
         tts_options: settings.ttsOptions,
         chunk_pause_ms: settings.chunkPauseMs === "" ? null : Number(settings.chunkPauseMs),
         chapter_pause_ms: settings.chapterPauseMs === "" ? null : Number(settings.chapterPauseMs),
+        ...settings.finish,
       });
       onMessage("Đã lưu cấu hình âm thanh.");
     } catch (error) {
@@ -943,6 +946,16 @@ export function ConfigDialog({
               </div>
               <TtsOptionsFields model={selectedModel} value={settings.ttsOptions}
                 onChange={(ttsOptions) => onSettingsChange({ ttsOptions })} />
+              <AudioFinishFields
+                value={settings.finish ?? DEFAULT_AUDIO_FINISH}
+                onChange={(patch) =>
+                  onSettingsChange({ finish: { ...(settings.finish ?? DEFAULT_AUDIO_FINISH), ...patch } })
+                }
+                bookId={bookId}
+                chunkPauseMs={Number(settings.chunkPauseMs) || 0}
+                chapterPauseMs={Number(settings.chapterPauseMs) || 0}
+                withEffects={settings.withEffects}
+              />
             </div>
             {usesReferenceClip && (
               <div className="rounded-md bg-muted/30 p-3 text-xs text-muted-foreground">

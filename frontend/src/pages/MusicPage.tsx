@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { AudioWaveform, Music, Plus, Edit2, Trash2, Play, Pause, FileAudio, Save } from "lucide-react";
-import { api, postForm, AudioProcessResult, MusicItem } from "@/api";
+import { api, postForm, postJson, AudioProcessResult, MusicItem, MusicMood } from "@/api";
 import { AudioStudioDialog } from "@/components/common/AudioStudioDialog";
 import { Header, LoadingState, EmptyState } from "@/components/common/Header";
 import { Card, CardHeader, CardTitle, CardContent } from "@/components/ui/card";
@@ -9,8 +9,14 @@ import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "@/components/ui/dialog";
 
+const selectClass =
+  "h-9 w-full rounded-md border border-input bg-background px-3 text-sm focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring";
+
 export function MusicPage() {
   const [items, setItems] = useState<MusicItem[]>([]);
+  const [moods, setMoods] = useState<MusicMood[]>([]);
+  const [moodFilter, setMoodFilter] = useState("");
+  const [editMood, setEditMood] = useState("");
   const [loading, setLoading] = useState(true);
   const [playingId, setPlayingId] = useState<number | null>(null);
   const [editingItem, setEditingItem] = useState<MusicItem | null>(null);
@@ -23,8 +29,11 @@ export function MusicPage() {
 
   const loadData = () => {
     setLoading(true);
-    api<{ music: MusicItem[] }>("/music/list")
-      .then((res) => setItems(res.music || []))
+    api<{ music: MusicItem[]; moods?: MusicMood[] }>("/music/list")
+      .then((res) => {
+        setItems(res.music || []);
+        setMoods(res.moods || []);
+      })
       .catch((err) => console.error("Lỗi khi tải danh sách nhạc:", err))
       .finally(() => setLoading(false));
   };
@@ -72,6 +81,7 @@ export function MusicPage() {
     setEditName(item.name);
     setEditDesc(item.description || "");
     setEditLicense(item.license || "");
+    setEditMood(item.mood || "");
   };
 
   const handleSaveEdit = async () => {
@@ -86,6 +96,7 @@ export function MusicPage() {
       metaForm.append("description", editDesc.trim());
       metaForm.append("license", editLicense.trim());
       await postForm(`/music/${editingItem.id}/metadata`, metaForm);
+      if (editMood !== (editingItem.mood || "")) await postJson(`/music/${editingItem.id}/mood`, { mood: editMood });
 
       setEditingItem(null);
       loadData();
@@ -94,10 +105,12 @@ export function MusicPage() {
     }
   };
 
+  const moodLabel = (value?: string) => moods.find((mood) => mood.value === value)?.label;
   const filteredItems = items.filter(
     (i) =>
-      i.name.toLowerCase().includes(search.toLowerCase()) ||
-      (i.description && i.description.toLowerCase().includes(search.toLowerCase()))
+      (!moodFilter || i.mood === moodFilter) &&
+      (i.name.toLowerCase().includes(search.toLowerCase()) ||
+        (i.description && i.description.toLowerCase().includes(search.toLowerCase())))
   );
 
   return (
@@ -125,13 +138,26 @@ export function MusicPage() {
         }
       />
 
-      <div className="flex items-center justify-between gap-4">
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
         <Input
           placeholder="Tìm kiếm nhạc nền theo tên hoặc mô tả..."
           value={search}
           onChange={(e) => setSearch(e.target.value)}
           className="max-w-md"
         />
+        <select
+          className={`${selectClass} max-w-52`}
+          aria-label="Lọc theo không khí"
+          value={moodFilter}
+          onChange={(e) => setMoodFilter(e.target.value)}
+        >
+          <option value="">Mọi không khí</option>
+          {moods.map((mood) => (
+            <option key={mood.value} value={mood.value}>
+              {mood.label} ({items.filter((item) => item.mood === mood.value).length})
+            </option>
+          ))}
+        </select>
         <span className="text-xs font-mono text-muted-foreground">Tổng số: {filteredItems.length} file</span>
       </div>
 
@@ -157,6 +183,7 @@ export function MusicPage() {
                         </CardTitle>
                         <span className="text-[11px] font-mono text-muted-foreground">
                           {item.duration_sec ? `${Math.round(item.duration_sec)} giây` : "Chưa rõ độ dài"}
+                          {moodLabel(item.mood) && <span className="ml-2 text-primary">{moodLabel(item.mood)}</span>}
                         </span>
                       </div>
                     </div>
@@ -259,8 +286,25 @@ export function MusicPage() {
                 <Textarea value={editDesc} onChange={(e) => setEditDesc(e.target.value)} placeholder="Nhập ghi chú hoặc thông tin bản nhạc..." />
               </div>
               <div>
+                <label className="text-xs font-semibold text-foreground mb-1 block" htmlFor="music-mood">
+                  Không khí (để tự chọn làm nhạc nền theo cảnh)
+                </label>
+                <select id="music-mood" className={selectClass} value={editMood} onChange={(e) => setEditMood(e.target.value)}>
+                  <option value="">Không dùng cho nhạc nền theo cảnh</option>
+                  {moods.map((mood) => (
+                    <option key={mood.value} value={mood.value}>
+                      {mood.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
                 <label className="text-xs font-semibold text-foreground mb-1 block">Giấy phép / License</label>
-                <Input value={editLicense} onChange={(e) => setEditLicense(e.target.value)} placeholder="VD: CC-BY, Public Domain..." />
+                <Textarea
+                  value={editLicense}
+                  onChange={(e) => setEditLicense(e.target.value)}
+                  placeholder="VD: CC-BY, Public Domain... Dòng đầu là tên bản nhạc và tác giả, tự ghi vào mô tả YouTube."
+                />
               </div>
             </div>
             <DialogFooter>

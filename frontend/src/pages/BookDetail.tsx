@@ -32,7 +32,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { cn } from "@/lib/utils";
-import { AudioSettings, ConfigTab, NormalizationSettings, errorText } from "./book-detail/types";
+import { AudioFinish, AudioSettings, ConfigTab, NormalizationSettings, errorText } from "./book-detail/types";
 import { useBookDetail, useChapterAudio, useChapterValidation, useTtsOptions } from "./book-detail/useBookDetail";
 import { showToast } from "@/components/ui/toast";
 import { CheckField, LiveIndicator, TabBar } from "./book-detail/parts";
@@ -773,7 +773,7 @@ export function BookDetail() {
       model_id: string; voice_id: string; dialogue_voice_id?: string; max_chars: number;
       with_effects: boolean; tts_options: Record<string, string | number>;
       chunk_pause_ms: number; chapter_pause_ms: number;
-    }>(`/books/${bookId}/audio-settings`)
+    } & AudioFinish>(`/books/${bookId}/audio-settings`)
       .then((saved) => {
         if (cancelled) return;
         setSettings({
@@ -785,6 +785,13 @@ export function BookDetail() {
           ttsOptions: saved.tts_options || {},
           chunkPauseMs: String(saved.chunk_pause_ms ?? 300),
           chapterPauseMs: String(saved.chapter_pause_ms ?? 1500),
+          finish: {
+            noise_color: saved.noise_color,
+            noise_level_db: saved.noise_level_db,
+            natural_pauses: saved.natural_pauses,
+            auto_music: saved.auto_music,
+            music_level_db: saved.music_level_db,
+          },
         });
       })
       .catch((err) => !cancelled && showToast(errorText(err)));

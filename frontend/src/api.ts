@@ -108,7 +108,16 @@ export type Job = {
 };
 export type Media = { music: Array<{ id: number; name: string; duration_sec: number | null; description?: string; license?: string }>; photos: Array<{ name: string; size: number; is_video: boolean }>; voices: Array<{ name: string; size: number; description?: string }> };
 
-export type MusicItem = { id: number; name: string; duration_sec: number | null; description?: string; license?: string };
+export type MusicItem = {
+  id: number;
+  name: string;
+  duration_sec: number | null;
+  description?: string;
+  license?: string;
+  /** Không khí để tự chọn làm nhạc nền theo cảnh; "" = không dùng. */
+  mood?: string;
+};
+export type MusicMood = { value: string; label: string };
 export type PhotoItem = { name: string; size: number; modified?: number; size_kb?: number; is_video: boolean };
 export type VoiceItem = {
   name: string;
@@ -164,7 +173,17 @@ export type AudioClipOps = {
  *  labels for what was applied. */
 export type AudioProcessResult = AudioClipInfo & { applied: string[] };
 
-export type EffectItem = { id: number; marker: string; file_path: string; description: string };
+export type EffectItem = {
+  id: number;
+  marker: string;
+  file_path: string;
+  description: string;
+  /** Cụm từ trong lời kể làm hiệu ứng tự phát, cách nhau dấu phẩy; trống = chỉ theo marker. */
+  triggers: string;
+  gain_db: number;
+  /** Lý do file không dùng được; trống = ổn. */
+  problem: string;
+};
 
 export type YouTubeUploadItem = {
   id: number;

@@ -286,6 +286,13 @@ CREATE TABLE IF NOT EXISTS music (
     created_at      TEXT NOT NULL
 );
 
+-- Không khí của bản nhạc (app/scene_model.py MOODS); chỉ nhạc có dòng ở đây được tự chọn
+-- làm nhạc nền theo cảnh.
+CREATE TABLE IF NOT EXISTS music_mood (
+    music_id        INTEGER PRIMARY KEY REFERENCES music(id) ON DELETE CASCADE,
+    mood            TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS patch_warning (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
     patch_id        INTEGER NOT NULL REFERENCES patch(id) ON DELETE CASCADE,
@@ -305,6 +312,10 @@ CREATE TABLE IF NOT EXISTS sound_effect (
     marker          TEXT NOT NULL,
     file_path       TEXT NOT NULL,
     description     TEXT NOT NULL DEFAULT '',
+    -- Cụm từ trong truyện tự kích hoạt hiệu ứng, cách nhau dấu phẩy; trống = chỉ marker.
+    -- Nhiều dòng cùng marker là các biến thể, được dùng xoay vòng.
+    triggers        TEXT NOT NULL DEFAULT '',
+    gain_db         REAL NOT NULL DEFAULT 0,
     created_at      TEXT NOT NULL
 );
 
@@ -1118,6 +1129,16 @@ def _migrate(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE book ADD COLUMN music_volume REAL NOT NULL DEFAULT 0.20")
     if "overlay_config" not in existing:
         conn.execute("ALTER TABLE book ADD COLUMN overlay_config TEXT")
+    effect_existing = {row["name"] for row in conn.execute("PRAGMA table_info(sound_effect)")}
+    if "gain_db" not in effect_existing:
+        conn.execute("ALTER TABLE sound_effect ADD COLUMN gain_db REAL NOT NULL DEFAULT 0")
+    if "triggers" not in effect_existing:
+        from app.sound_effects import suggest_triggers
+
+        conn.execute("ALTER TABLE sound_effect ADD COLUMN triggers TEXT NOT NULL DEFAULT ''")
+        for row in conn.execute("SELECT id, marker FROM sound_effect").fetchall():
+            conn.execute("UPDATE sound_effect SET triggers = ? WHERE id = ?",
+                         (suggest_triggers(row["marker"]), row["id"]))
     voice_meta_existing = {row["name"] for row in conn.execute("PRAGMA table_info(voice_meta)")}
     if "gender" not in voice_meta_existing:
         conn.execute("ALTER TABLE voice_meta ADD COLUMN gender TEXT NOT NULL DEFAULT ''")

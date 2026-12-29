@@ -110,7 +110,7 @@ def test_dialogue_chunks_use_the_second_engine(tmp_path, monkeypatch):
     monkeypatch.setattr(audiobook_tts, "get_engine", registry.get)
     monkeypatch.setattr(settings, "tts_write_chunk_files", False)
 
-    ctx, _ = _ctx(conn, patch_id=patch_id, voice="narr", dialogue_voice="dlg")
+    ctx, _ = _ctx(conn, patch_id=patch_id, voice="narr", dialogue_voice="dlg", tts_engine="edge-tts")
     audiobook_tts.handle(ctx)
 
     narration = registry.engines["narr"].calls
@@ -128,7 +128,7 @@ def test_without_dialogue_voice_a_single_engine_reads_everything(tmp_path, monke
     monkeypatch.setattr(audiobook_tts, "get_engine", registry.get)
     monkeypatch.setattr(settings, "tts_write_chunk_files", False)
 
-    ctx, _ = _ctx(conn, patch_id=patch_id, voice="narr")
+    ctx, _ = _ctx(conn, patch_id=patch_id, voice="narr", tts_engine="edge-tts")
     audiobook_tts.handle(ctx)
 
     assert list(registry.engines) == ["narr"]

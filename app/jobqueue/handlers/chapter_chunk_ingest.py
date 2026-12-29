@@ -179,6 +179,7 @@ def handle(ctx) -> dict:
     opts = get_effective_normalization_options(ctx.conn, book)
     rules = repository.list_replace_rules(ctx.conn, book_id)
     limit = int(get_effective_audio_config(ctx.conn, book).get("max_chars") or 400)
+    markers = repository.sound_effect_markers(ctx.conn)
 
     grouped = _find_chapter_groups(root)
     if not grouped:
@@ -255,7 +256,8 @@ def handle(ctx) -> dict:
                 if not files:
                     continue
                 try:
-                    report = upload.install_chapter_chunks(book_id, chapter, opts, rules, limit, files, replace=replace)
+                    report = upload.install_chapter_chunks(book_id, chapter, opts, rules, limit, files,
+                                                            replace=replace, markers=markers)
                 except Exception as exc:
                     ctx.log(f"lỗi cài chương {ci+1}: {exc}", level=40)
                     errors.append(f"chương {ci+1}: {exc}")
