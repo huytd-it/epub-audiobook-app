@@ -65,9 +65,13 @@ VIDEO_DEFAULTS = {
     # Ảnh gốc của sách/patch (chưa vẽ chữ, logo) làm nền tĩnh, ảnh/video nền đặt lên trên như một tấm
     # card nghiêng. Góc nghiêng + chiều rộng ngẫu nhiên theo từng patch (cố định
     # suốt một video), chiều rộng nằm trong khoảng min-max (% chiều rộng khung).
+    # Có thể tắt độ nghiêng và chỉnh vị trí tâm card (% khung hình, 50 = giữa).
     "background_card_enabled": True,
     "background_card_width_min": 70,
     "background_card_width_max": 80,
+    "background_card_tilt_enabled": True,
+    "background_card_x": 50,
+    "background_card_y": 50,
     # Các lớp chữ đè lên toàn bộ video (xem VIDEO_TEXT_OVERLAY_DEFAULTS).
     "video_text_overlays": [],
 }
@@ -293,6 +297,10 @@ def validate_video_config(config: dict | None) -> dict:
     if card_min > card_max:
         raise ValueError("background card min width must not exceed max width")
     result["background_card_width_min"], result["background_card_width_max"] = card_min, card_max
+    if not isinstance(result["background_card_tilt_enabled"], bool):
+        raise ValueError("background_card_tilt_enabled must be boolean")
+    result["background_card_x"] = _number_in(result["background_card_x"], 0, 100, "background_card_x")
+    result["background_card_y"] = _number_in(result["background_card_y"], 0, 100, "background_card_y")
     result["video_text_overlays"] = validate_text_overlays(result["video_text_overlays"])
     return result
 

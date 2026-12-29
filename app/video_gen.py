@@ -405,7 +405,9 @@ def _build_zoompan_filter(image_type: str, width: int, height: int, fps: int, du
 # gaps land where the preview draws them. (showwaves, the old source, is a
 # per-frame oscilloscope - a hair-thin trace that looks nothing like the preview.)
 _WAVE_BAR_PITCH = 34        # frame px per bar; a 1920 band lands on the preview's 56-bar cap
-_WAVE_BAR_GAP = 7 / 17      # share of each slot left empty, as in the preview
+_WAVE_BAR_GAP = 10 / 17     # share of each slot left empty, as in the preview: bars are
+                            # 7/17 of a slot, ~30% thinner than the former 10/17
+_WAVE_SCALE = 0.7           # waveform band/diameter drawn at ~70% of waveform_height
 _WAVE_MIN_BARS = 14
 _WAVE_MAX_BARS = 56
 _WAVE_RADIAL_BARS = 32
@@ -535,7 +537,7 @@ def _waveform_chains(config: dict, width: int, height: int, audio_input: int,
                      video_label: str, fps: int = 30) -> tuple[list[str], str, str]:
     """Burn the narration waveform the way WaveformPreview.tsx draws it, and hand
     the untouched narration back for output mixing."""
-    band = int(config.get("waveform_height", 120))
+    band = round(int(config.get("waveform_height", 120)) * _WAVE_SCALE)
     style = config.get("waveform_style", "line")
     color = str(config.get("waveform_color", "#ffffff")).lstrip("#")
     opacity = float(config.get("waveform_opacity", 0.85))
@@ -604,7 +606,7 @@ def _waveform_chains(config: dict, width: int, height: int, audio_input: int,
         base = "[withpanel]"
     chains += [
         "[wave]split=2[waveglowsrc][wavelit]",
-        "[waveglowsrc]gblur=sigma=8[waveglow]",
+        "[waveglowsrc]gblur=sigma=6[waveglow]",
         f"{base}[waveglow]overlay=x={x}:y={y}:shortest=1[withglow]",
         f"[withglow][wavelit]overlay=x={x}:y={y}:shortest=1[vout]",
     ]
@@ -1170,19 +1172,29 @@ CARD_BORDER = 0.006                 # border thickness as a share of the frame w
 CARD_SHADOW_OPACITY = 0.55
 
 
-def card_layout(seed: str, width_range: tuple[float, float] | None = None) -> dict:
+def card_layout(seed: str, width_range: tuple[float, float] | None = None, *,
+                tilt_enabled: bool = True,
+                position: tuple[float, float] | None = None) -> dict:
     """Geometry of the background card for one patch (see CARD_* above).
 
     width_range is (min, max) in % of the frame width; the drawn width lands
-    anywhere inside it, so min == max pins the size and only the tilt varies."""
+    anywhere inside it, so min == max pins the size and only the tilt varies.
+    position is the card centre as (x, y) in % of the frame; None keeps the
+    seeded nudge around the centre. tilt_enabled=False draws the card upright."""
     rng = random.Random(f"{seed}:card")
     low, high = sorted(width_range or CARD_WIDTH_RANGE)
     angle = rng.uniform(*CARD_ANGLE_RANGE) * rng.choice((-1, 1))
+    scale = rng.uniform(low, high) / 100
+    if position is not None:
+        cx, cy = float(position[0]) / 100, float(position[1]) / 100
+    else:
+        cx = 0.5 + rng.uniform(-CARD_JITTER, CARD_JITTER)
+        cy = 0.5 + rng.uniform(-CARD_JITTER, CARD_JITTER)
     return {
-        "scale": rng.uniform(low, high) / 100,
-        "angle": angle,
-        "dx": rng.uniform(-CARD_JITTER, CARD_JITTER),
-        "dy": rng.uniform(-CARD_JITTER, CARD_JITTER),
+        "scale": scale,
+        "angle": angle if tilt_enabled else 0.0,
+        "cx": cx,
+        "cy": cy,
     }
 
 
@@ -1197,13 +1209,20 @@ def _card_piece_graph(width: int, height: int, fps: int, length: float, layout: 
     card_h = _even(card_w * height / width)
     border = max(2, round(width * CARD_BORDER))
     outer_w, outer_h = card_w + 2 * border, card_h + 2 * border
-    angle = f"{layout['angle'] * 3.141592653589793 / 180:.6f}"
-    rotate = f"rotate=a={angle}:c=none:ow=rotw({angle}):oh=roth({angle})"
+    tilted = abs(layout["angle"]) > 1e-9
+    if tilted:
+        angle = f"{layout['angle'] * 3.141592653589793 / 180:.6f}"
+        rotate = f"rotate=a={angle}:c=none:ow=rotw({angle}):oh=roth({angle})"
+        card_filter = f"pad={outer_w}:{outer_h}:{border}:{border}:color=white,{rotate}[card]"
+        shadow_rotate = f"{rotate},"
+    else:
+        card_filter = f"pad={outer_w}:{outer_h}:{border}:{border}:color=white[card]"
+        shadow_rotate = ""
     blur = max(6, round(width * 0.008))
     pad = blur * 3
     shadow_dx, shadow_dy = round(width * 0.006), round(height * 0.012)
-    x = f"(W-w)/2+{round(width * layout['dx'])}"
-    y = f"(H-h)/2+{round(height * layout['dy'])}"
+    x = f"{round(width * layout['cx'])}-w/2"
+    y = f"{round(height * layout['cy'])}-h/2"
     content = (f"scale={card_w}:{card_h}:force_original_aspect_ratio=increase,"
                f"crop={card_w}:{card_h},setsar=1")
     if ken_burns:
@@ -1212,10 +1231,9 @@ def _card_piece_graph(width: int, height: int, fps: int, length: float, layout: 
     return ";".join([
         f"[0:v]scale={width}:{height}:force_original_aspect_ratio=increase,"
         f"crop={width}:{height},setsar=1,fps={fps},format=rgba[base]",
-        f"[1:v]{content},fps={fps},format=rgba,"
-        f"pad={outer_w}:{outer_h}:{border}:{border}:color=white,{rotate}[card]",
+        f"[1:v]{content},fps={fps},format=rgba,{card_filter}",
         f"color=c=black:s={outer_w}x{outer_h}:r={fps},format=rgba,"
-        f"colorchannelmixer=aa={CARD_SHADOW_OPACITY},{rotate},"
+        f"colorchannelmixer=aa={CARD_SHADOW_OPACITY},{shadow_rotate}"
         f"pad=iw+{2 * pad}:ih+{2 * pad}:{pad}:{pad}:color=black@0,gblur=sigma={blur},"
         "trim=end_frame=1,loop=loop=-1:size=1[shadow]",
         f"[base][shadow]overlay=x='{x}+{shadow_dx}':y='{y}+{shadow_dy}':shortest=0[based]",
@@ -1239,14 +1257,18 @@ def generate_background_sequence(
     branding_overlay_path: str | None = None,
     base_image: str | None = None,
     card_width_range: tuple[float, float] | None = None,
+    card_tilt_enabled: bool = True,
+    card_position: tuple[float, float] | None = None,
 ) -> None:
     """Render rotating silent backgrounds, then mux narration/music once.
 
     base_image: when given (the clean source artwork), it becomes the still backdrop
-    of every piece and each background is laid over it as a tilted card - see
+    of every piece and each background is laid over it as a card - see
     _card_piece_graph. The card geometry comes from card_layout(seed), so it
     stays fixed for the whole video. card_width_range is its (min, max) width in
-    % of the frame. fit_mode is then unused: the card always crops to fill."""
+    % of the frame; card_tilt_enabled=False keeps the card upright and
+    card_position=(x, y) places its centre in % of the frame. fit_mode is then
+    unused: the card always crops to fill."""
     _ensure_out_dir(out_path)
     duration = _probe_duration(audio_path)
     # Built before the (expensive) background pieces so a broken music input
@@ -1256,7 +1278,9 @@ def generate_background_sequence(
     if base_image and not Path(base_image).is_file():
         logger.warning("card backdrop missing, rendering full-frame backgrounds: %s", base_image)
         base_image = None
-    layout = card_layout(seed, card_width_range) if base_image else None
+    layout = (card_layout(seed, card_width_range, tilt_enabled=card_tilt_enabled,
+                          position=card_position)
+              if base_image else None)
     plan = plan_background_segments(
         valid, duration, image_duration, mode, seed=seed, start_index=start_index,
         clip_duration=_video_background_duration_probe())
@@ -1582,9 +1606,16 @@ def generate_full_video(
             if (video_config or {}).get("background_card_enabled"):
                 backdrop = image_overlay.card_backdrop(book, patch, video_config)
                 if backdrop:
-                    card = {"base_image": backdrop, "card_width_range": (
-                        float(video_config.get("background_card_width_min") or CARD_WIDTH_RANGE[0]),
-                        float(video_config.get("background_card_width_max") or CARD_WIDTH_RANGE[1]))}
+                    card_x, card_y = video_config.get("background_card_x"), video_config.get("background_card_y")
+                    card = {
+                        "base_image": backdrop,
+                        "card_width_range": (
+                            float(video_config.get("background_card_width_min") or CARD_WIDTH_RANGE[0]),
+                            float(video_config.get("background_card_width_max") or CARD_WIDTH_RANGE[1])),
+                        "card_tilt_enabled": bool(video_config.get("background_card_tilt_enabled", True)),
+                        "card_position": (
+                            (float(card_x), float(card_y)) if card_x is not None and card_y is not None else None),
+                    }
             raw_for_greeting = resolve_configured_patch_image(patch, video_config, resolve_patch_image(patch, book, default_image) or default_image)
             greeting_paths = []
             if raw_for_greeting and intro_audio:

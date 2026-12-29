@@ -168,7 +168,14 @@ def _card_options(config: dict, backdrop: str | None) -> dict:
         return {}
     low = config.get("background_card_width_min") or video_gen.CARD_WIDTH_RANGE[0]
     high = config.get("background_card_width_max") or video_gen.CARD_WIDTH_RANGE[1]
-    return {"base_image": backdrop, "card_width_range": (float(low), float(high))}
+    x, y = config.get("background_card_x"), config.get("background_card_y")
+    position = (float(x), float(y)) if x is not None and y is not None else None
+    return {
+        "base_image": backdrop,
+        "card_width_range": (float(low), float(high)),
+        "card_tilt_enabled": bool(config.get("background_card_tilt_enabled", True)),
+        "card_position": position,
+    }
 
 
 def _render_from_snapshot(ctx, patch, book, pipeline: dict, snapshot: dict) -> str:

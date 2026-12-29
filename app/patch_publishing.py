@@ -317,6 +317,7 @@ def build_enqueue_snapshot(conn: sqlite3.Connection, book, patch, resolved: dict
             "subtitle_background_enabled", "subtitle_background_color", "subtitle_background_opacity",
             "subtitle_font_family", "subtitle_background_padding",
             "background_card_enabled", "background_card_width_min", "background_card_width_max",
+            "background_card_tilt_enabled", "background_card_x", "background_card_y",
             "video_text_overlays",
         )},
     }

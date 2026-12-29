@@ -224,6 +224,11 @@ export type VideoConfig = {
   /** Chiều rộng card tối thiểu / tối đa, % chiều rộng khung hình (30-100). */
   background_card_width_min?: number;
   background_card_width_max?: number;
+  /** Bật độ nghiêng ngẫu nhiên (1,5°-4,5°); tắt để card thẳng đứng. */
+  background_card_tilt_enabled?: boolean;
+  /** Vị trí tâm card, % khung hình (0-100); mặc định 50 = chính giữa. */
+  background_card_x?: number;
+  background_card_y?: number;
   /** Các lớp chữ đè lên toàn bộ video. */
   video_text_overlays?: VideoTextOverlay[];
 };

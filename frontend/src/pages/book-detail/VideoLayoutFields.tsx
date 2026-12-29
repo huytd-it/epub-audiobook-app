@@ -11,6 +11,7 @@ const CARD_DEFAULT_MIN = 70;
 const CARD_DEFAULT_MAX = 80;
 const CARD_LIMIT_MIN = 30;
 const CARD_LIMIT_MAX = 100;
+const CARD_POSITION_DEFAULT = 50;
 const MAX_TEXT_LAYERS = 6;
 
 export const DEFAULT_TEXT_OVERLAY: VideoTextOverlay = {
@@ -75,20 +76,38 @@ function PreviewStage({ className, children }: { className?: string; children: (
   );
 }
 
-type CardConfig = Pick<VideoConfig, "background_card_enabled" | "background_card_width_min" | "background_card_width_max">;
+type CardConfig = Pick<
+  VideoConfig,
+  | "background_card_enabled"
+  | "background_card_width_min"
+  | "background_card_width_max"
+  | "background_card_tilt_enabled"
+  | "background_card_x"
+  | "background_card_y"
+>;
 
-/** Chế độ card: ảnh gốc của sách/tập (chưa vẽ chữ, logo) làm nền, ảnh/video nền đặt lên thành card nghiêng.
- * Góc nghiêng + chiều rộng ngẫu nhiên theo từng patch, cố định trong một video. */
+/** Chế độ card: ảnh gốc của sách/tập (chưa vẽ chữ, logo) làm nền, ảnh/video nền đặt lên thành card.
+ * Chiều rộng + góc nghiêng ngẫu nhiên theo từng patch, cố định trong một video; có thể chỉnh vị trí
+ * tâm card và tắt độ nghiêng. */
 export function BackgroundCardFields({ config, onChange }: { config: CardConfig; onChange: (patch: Partial<CardConfig>) => void }) {
   const enabled = config.background_card_enabled ?? true;
   const low = config.background_card_width_min ?? CARD_DEFAULT_MIN;
   const high = config.background_card_width_max ?? CARD_DEFAULT_MAX;
+  const tiltEnabled = config.background_card_tilt_enabled ?? true;
+  const x = config.background_card_x ?? CARD_POSITION_DEFAULT;
+  const y = config.background_card_y ?? CARD_POSITION_DEFAULT;
+  const centered = x === CARD_POSITION_DEFAULT && y === CARD_POSITION_DEFAULT;
   const setLow = (value: number) => onChange({ background_card_width_min: value, background_card_width_max: Math.max(high, value) });
   const setHigh = (value: number) => onChange({ background_card_width_max: value, background_card_width_min: Math.min(low, value) });
   const outline = (width: number, dashed: boolean, rotate: number) => (
     <div
-      className={cn("absolute left-1/2 top-1/2 aspect-video", dashed ? "border-2 border-dashed border-white/70" : "border-[3px] border-white bg-sky-900/80 shadow-[6px_10px_18px_rgba(0,0,0,0.55)]")}
-      style={{ width: `${width}%`, transform: `translate(-50%, -50%) rotate(${rotate}deg)` }}
+      className={cn("absolute aspect-video", dashed ? "border-2 border-dashed border-white/70" : "border-[3px] border-white bg-sky-900/80 shadow-[6px_10px_18px_rgba(0,0,0,0.55)]")}
+      style={{
+        width: `${width}%`,
+        left: `${x}%`,
+        top: `${y}%`,
+        transform: `translate(-50%, -50%) rotate(${rotate}deg)`,
+      }}
     />
   );
 
@@ -100,8 +119,8 @@ export function BackgroundCardFields({ config, onChange }: { config: CardConfig;
             <Layers className="h-4 w-4 text-primary" /> Nền dạng card trên ảnh gốc
           </div>
           <p className="mt-1 text-[11px] leading-4 text-muted-foreground">
-            Ảnh nền gốc của sách (chưa chèn chữ, logo) làm nền tĩnh, ảnh/video nền đặt lên trên như một tấm card có viền và bóng đổ. Góc nghiêng
-            (1,5°-4,5°) và chiều rộng được chọn ngẫu nhiên theo từng tập, giữ cố định suốt một video.
+            Ảnh nền gốc của sách (chưa chèn chữ, logo) làm nền tĩnh, ảnh/video nền đặt lên trên như một tấm card có viền và bóng đổ. Có thể chỉnh
+            vị trí và tắt độ nghiêng; chiều rộng (và góc nghiêng khi bật) được chọn ngẫu nhiên theo từng tập, giữ cố định suốt một video.
           </p>
         </div>
         <CheckField checked={enabled} onChange={(value) => onChange({ background_card_enabled: value })} label="Bật" />
@@ -110,10 +129,10 @@ export function BackgroundCardFields({ config, onChange }: { config: CardConfig;
         <PreviewStage>
           {() => (
             <>
-              {outline((low + high) / 2, false, -3)}
+              {outline((low + high) / 2, false, tiltEnabled ? -3 : 0)}
               {outline(low, true, 0)}
               {outline(high, true, 0)}
-              <span className="absolute bottom-1 left-1 z-10 rounded bg-black/70 px-1.5 py-0.5 text-[10px] text-white/90">Nét đứt: rộng nhỏ nhất / lớn nhất</span>
+              <span className="absolute bottom-1 left-1 z-10 rounded bg-black/70 px-1.5 py-0.5 text-[10px] text-white/90">Viền trắng: card · Nét đứt: rộng nhỏ nhất / lớn nhất</span>
             </>
           )}
         </PreviewStage>
@@ -124,8 +143,34 @@ export function BackgroundCardFields({ config, onChange }: { config: CardConfig;
           <Field label={`Rộng lớn nhất: ${high}%`} hint="Giới hạn max width của nền">
             <input className="w-full accent-primary" type="range" min={CARD_LIMIT_MIN} max={CARD_LIMIT_MAX} step="1" value={high} onChange={(event) => setHigh(Number(event.target.value))} />
           </Field>
+          <div className="grid grid-cols-2 gap-3">
+            <Field label={`Ngang (X): ${x}%`} hint="0 = trái · 100 = phải">
+              <input className="w-full accent-primary" type="range" min={0} max={100} step="1" value={x} onChange={(event) => onChange({ background_card_x: Number(event.target.value) })} />
+            </Field>
+            <Field label={`Dọc (Y): ${y}%`} hint="0 = trên · 100 = dưới">
+              <input className="w-full accent-primary" type="range" min={0} max={100} step="1" value={y} onChange={(event) => onChange({ background_card_y: Number(event.target.value) })} />
+            </Field>
+          </div>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <CheckField
+              checked={tiltEnabled}
+              onChange={(value) => onChange({ background_card_tilt_enabled: value })}
+              label="Bật độ nghiêng ngẫu nhiên"
+            />
+            {!centered && (
+              <button
+                type="button"
+                className="text-[11px] font-medium text-primary hover:underline"
+                onClick={() => onChange({ background_card_x: CARD_POSITION_DEFAULT, background_card_y: CARD_POSITION_DEFAULT })}
+              >
+                Về chính giữa
+              </button>
+            )}
+          </div>
           <p className="text-[11px] leading-4 text-muted-foreground">
-            Mỗi tập nhận một chiều rộng ngẫu nhiên trong khoảng {low}%-{high}%. Đặt hai giá trị bằng nhau để cố định kích thước.
+            Mỗi tập nhận một chiều rộng ngẫu nhiên trong khoảng {low}%-{high}%.{" "}
+            {tiltEnabled ? "Góc nghiêng ngẫu nhiên 1,5°-4,5°; tắt để card thẳng đứng." : "Card đang thẳng đứng (không nghiêng)."}{" "}
+            Tâm card đặt tại {x}% ngang, {y}% dọc. Đặt hai giá trị rộng bằng nhau để cố định kích thước.
           </p>
         </div>
       </div>

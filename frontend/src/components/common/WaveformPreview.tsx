@@ -13,15 +13,16 @@ export type WaveformPreviewSettings = {
   waveform_background_opacity: number;
 };
 
-/** One bar every 17px keeps the columns thick and countable instead of hair-thin. */
+/** One bar every 17px; bars are ~30% thinner than before (7px instead of 10px). */
 const BAR_PITCH = 17;
-const BAR_WIDTH = 10;
+const BAR_WIDTH = 7;
 const MIN_BARS = 14;
 const MAX_BARS = 56;
 const RADIAL_BARS = 32;
-/** Band size as a fraction of the stage, mapped from the 40..400px height slider. */
-const MIN_FRACTION = 0.34;
-const MAX_FRACTION = 0.86;
+/** Band size as a fraction of the stage, mapped from the 40..400px height slider.
+ *  ~30% smaller than the former 0.34..0.86 range, matching the render scale. */
+const MIN_FRACTION = 0.24;
+const MAX_FRACTION = 0.6;
 
 const LAYOUT_LABELS = { horizontal: "Ngang", vertical: "Dọc", circular: "Tròn" } as const;
 const POSITION_LABELS = { top: "trên khung", center: "giữa khung", bottom: "dưới khung" } as const;
@@ -93,7 +94,7 @@ function drawBars(
   const { x, y, w, h } = rect;
   const count = clamp(Math.round(w / BAR_PITCH), MIN_BARS, MAX_BARS);
   const slot = w / count;
-  const barWidth = Math.max(3, Math.min(BAR_WIDTH, slot - 5));
+  const barWidth = Math.max(2, Math.min(BAR_WIDTH, slot - 5));
   const style = settings.waveform_style;
   const mid = y + h / 2;
   const reach = (h / 2) * 0.94;
@@ -102,7 +103,7 @@ function drawBars(
   ctx.fillStyle = color;
   ctx.strokeStyle = color;
   ctx.shadowColor = withAlpha(settings.waveform_color, settings.waveform_opacity * 0.8);
-  ctx.shadowBlur = 14;
+  ctx.shadowBlur = 10;
 
   for (let i = 0; i < count; i += 1) {
     const cx = x + (i + 0.5) * slot;
@@ -144,17 +145,17 @@ function drawRadial(
   const inner = radius * 0.3;
   const reach = radius - inner;
   const color = withAlpha(settings.waveform_color, settings.waveform_opacity);
-  const barWidth = Math.max(6, Math.min(BAR_WIDTH, (2 * Math.PI * inner) / RADIAL_BARS - 3));
+  const barWidth = Math.max(4, Math.min(BAR_WIDTH, (2 * Math.PI * inner) / RADIAL_BARS - 3));
 
   ctx.strokeStyle = withAlpha(settings.waveform_color, settings.waveform_opacity * 0.45);
-  ctx.lineWidth = 2;
+  ctx.lineWidth = 1.5;
   ctx.beginPath();
   ctx.arc(cx, cy, inner, 0, Math.PI * 2);
   ctx.stroke();
 
   ctx.fillStyle = color;
   ctx.shadowColor = color;
-  ctx.shadowBlur = 14;
+  ctx.shadowBlur = 10;
   for (let i = 0; i < RADIAL_BARS; i += 1) {
     const angle = (i / RADIAL_BARS) * Math.PI * 2 - Math.PI / 2;
     const amp = Math.max(barWidth, amplitudeAt(i, RADIAL_BARS, time) * reach);
@@ -239,7 +240,7 @@ export function WaveformPreview({
         const cx = width / 2;
         const cy = offsetY + bandSize / 2;
         ctx.fillStyle = panel;
-        roundedRect(ctx, cx - size / 2 - 16, cy - size / 2 - 16, size + 32, size + 32, 16);
+        roundedRect(ctx, cx - size / 2 - 11, cy - size / 2 - 11, size + 22, size + 22, 11);
         drawRadial(ctx, { cx, cy, radius: size / 2 }, current, time);
       } else if (current.waveform_layout === "vertical") {
         // The overlay hugs the left edge; draw the same bars under a quarter turn.
@@ -248,7 +249,7 @@ export function WaveformPreview({
         const top = pad;
         const length = stageHeight - pad * 2;
         ctx.fillStyle = panel;
-        roundedRect(ctx, left - 12, top - 8, thickness + 24, length + 16, 14);
+        roundedRect(ctx, left - 8, top - 6, thickness + 16, length + 12, 10);
         ctx.save();
         ctx.translate(left, top + length);
         ctx.rotate(-Math.PI / 2);
@@ -256,7 +257,7 @@ export function WaveformPreview({
         ctx.restore();
       } else {
         ctx.fillStyle = panel;
-        ctx.fillRect(0, offsetY - 10, width, bandSize + 20);
+        ctx.fillRect(0, offsetY - 7, width, bandSize + 14);
         drawBars(ctx, { x: width * 0.03, y: offsetY, w: width * 0.94, h: bandSize }, current, time);
       }
 

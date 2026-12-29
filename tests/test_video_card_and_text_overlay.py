@@ -31,6 +31,23 @@ def test_card_layout_respects_width_range_and_tilt_bounds():
     assert video_gen.card_layout("1-1", (65, 65))["scale"] == pytest.approx(0.65)
 
 
+def test_card_layout_places_centre_and_can_disable_tilt():
+    layout = video_gen.card_layout("1-2", (60, 60), tilt_enabled=False, position=(25, 75))
+    assert layout["angle"] == 0
+    assert layout["scale"] == pytest.approx(0.6)
+    assert layout["cx"] == pytest.approx(0.25)
+    assert layout["cy"] == pytest.approx(0.75)
+
+
+def test_card_piece_graph_honours_position_and_skips_rotation_when_flat():
+    flat = video_gen.card_layout("1-2", (60, 60), tilt_enabled=False, position=(25, 75))
+    graph = video_gen._card_piece_graph(1920, 1080, 30, 4, flat)
+    assert "rotate=" not in graph
+    assert "overlay=x='480-w/2':y='810-h/2'" in graph
+    tilted = video_gen.card_layout("1-2", (60, 60), position=(25, 75))
+    assert "rotate=a=" in video_gen._card_piece_graph(1920, 1080, 30, 4, tilted)
+
+
 def _angles(cmds: list[list[str]]) -> list[str]:
     graphs = [cmd[cmd.index("-filter_complex") + 1] for cmd in cmds if "-filter_complex" in cmd]
     return [m for g in graphs for m in re.findall(r"rotate=a=(-?[0-9.]+)", g)[:1]]
@@ -58,6 +75,25 @@ def test_sequence_with_base_image_keeps_one_card_for_the_whole_video(tmp_path, m
     assert len(set(_angles(pieces))) == 1
     # 60% of 1920 -> 1152 px wide card, same for every piece
     assert all("scale=1152:648" in cmd[cmd.index("-filter_complex") + 1] for cmd in pieces)
+
+
+def test_sequence_flat_card_at_custom_position(tmp_path, monkeypatch):
+    bg = tmp_path / "bg.png"
+    Image.new("RGB", (64, 36), (80, 0, 0)).save(bg)
+    thumb = tmp_path / "thumb.png"
+    Image.new("RGB", (64, 36)).save(thumb)
+    cmds: list[list[str]] = []
+    monkeypatch.setattr(video_gen, "_probe_duration", lambda path: 4.0)
+    monkeypatch.setattr(video_gen, "_run_encoder", lambda cmd, **kw: cmds.append(cmd))
+    monkeypatch.setattr(video_gen, "concat_segments", lambda pieces, out, **kw: None)
+    video_gen.generate_background_sequence(
+        [str(bg)], "audio.wav", str(tmp_path / "out.mp4"), resolution=(1920, 1080), fps=30,
+        image_duration=4, seed="7-42", base_image=str(thumb), card_width_range=(60, 60),
+        card_tilt_enabled=False, card_position=(25, 75))
+    piece = [cmd for cmd in cmds if "-filter_complex" in cmd and str(thumb) in cmd][0]
+    graph = piece[piece.index("-filter_complex") + 1]
+    assert "rotate=" not in graph
+    assert "overlay=x='480-w/2':y='810-h/2'" in graph
 
 
 def test_sequence_without_base_image_renders_full_frame(tmp_path, monkeypatch):
@@ -92,7 +128,13 @@ def test_card_options_follow_config(tmp_path):
     assert _card_options({"background_card_enabled": True}, None) == {}
     options = _card_options({"background_card_enabled": True, "background_card_width_min": 50,
                              "background_card_width_max": 65}, str(thumb))
-    assert options == {"base_image": str(thumb), "card_width_range": (50.0, 65.0)}
+    assert options == {"base_image": str(thumb), "card_width_range": (50.0, 65.0),
+                       "card_tilt_enabled": True, "card_position": None}
+    options = _card_options({"background_card_enabled": True, "background_card_width_min": 50,
+                             "background_card_width_max": 65, "background_card_tilt_enabled": False,
+                             "background_card_x": 25, "background_card_y": 75}, str(thumb))
+    assert options == {"base_image": str(thumb), "card_width_range": (50.0, 65.0),
+                       "card_tilt_enabled": False, "card_position": (25.0, 75.0)}
 
 
 # --- config validation -------------------------------------------------------------
@@ -101,6 +143,8 @@ def test_video_config_defaults_enable_card_mode():
     config = validate_video_config({})
     assert config["background_card_enabled"] is True
     assert (config["background_card_width_min"], config["background_card_width_max"]) == (70, 80)
+    assert config["background_card_tilt_enabled"] is True
+    assert (config["background_card_x"], config["background_card_y"]) == (50, 50)
     assert config["video_text_overlays"] == []
 
 
@@ -109,6 +153,9 @@ def test_video_config_defaults_enable_card_mode():
     {"background_card_width_min": 10},
     {"background_card_width_max": 120},
     {"background_card_enabled": "yes"},
+    {"background_card_tilt_enabled": "no"},
+    {"background_card_x": 101},
+    {"background_card_y": -1},
 ])
 def test_video_config_rejects_bad_card_settings(patch):
     with pytest.raises(ValueError):
