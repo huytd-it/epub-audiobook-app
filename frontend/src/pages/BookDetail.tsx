@@ -385,8 +385,8 @@ type YoutubeRemapItem = {
   title: string;
   youtube_video_id: string;
   youtube_url: string;
-  source: "upload" | "legacy";
-  source_id: number;
+  source: "upload" | "legacy" | "playlist";
+  source_id: number | null;
   upload_id: number | null;
   video_id: number | null;
   match: string;
@@ -419,6 +419,7 @@ type YoutubeRemapUnresolved = {
 type YoutubeRemapResult = {
   book_id: number;
   dry_run: boolean;
+  playlist: { status: "ok" | "none" | "error"; error: string | null; total: number };
   counts: {
     create: number;
     update: number;
@@ -429,6 +430,8 @@ type YoutubeRemapResult = {
     matched: number;
     duplicate: number;
     unresolved: number;
+    /** Tập đang gắn video khác với video trong playlist. */
+    playlist_conflict: number;
   };
   items: YoutubeRemapItem[];
   duplicates: YoutubeRemapDuplicate[];
@@ -456,6 +459,12 @@ const REMAP_MATCH_LABEL: Record<string, string> = {
   source: "nguồn render",
 };
 
+const REMAP_SOURCE_LABEL: Record<YoutubeRemapItem["source"], string> = {
+  upload: "app đăng",
+  legacy: "videos cũ",
+  playlist: "playlist YouTube",
+};
+
 const REMAP_REASON_LABEL: Record<string, string> = {
   pipeline_active: "pipeline đang chạy",
   sync_published_stage: "đồng bộ stage published",
@@ -470,10 +479,12 @@ const REMAP_UNRESOLVED_LABEL: Record<string, string> = {
   chapter_out_of_range: "khoảng chương ngoài phạm vi",
   already_linked_other_patch: "video đã gắn patch khác",
   youtube_id_other_book: "YouTube ID thuộc sách khác",
+  title_other_book: "tiêu đề là của sách khác",
+  no_book_in_title: "playlist dùng chung, tiêu đề không có tên sách",
   conflicting_patches: "cùng YouTube ID khớp nhiều patch",
 };
 
-/** Dò tiêu đề các video YouTube đã upload (và bảng videos cũ) để gắn lại URL
+/** Dò tiêu đề các video YouTube đã upload (và bảng videos cũ, playlist của sách) để gắn lại URL
  * video với đúng patch. Chạy dry-run trước để xem kế hoạch rồi mới áp dụng. */
 function YoutubeRemapDialog({
   bookId,
@@ -488,37 +499,41 @@ function YoutubeRemapDialog({
 }) {
   const [preview, setPreview] = useState<YoutubeRemapResult>();
   const [busy, setBusy] = useState<"preview" | "apply">();
+  const [preferPlaylist, setPreferPlaylist] = useState(false);
 
-  const send = (dryRun: boolean) =>
-    postJson<YoutubeRemapResult>(`/books/${bookId}/patches/youtube-remap`, { dry_run: dryRun });
+  const send = useCallback((dryRun: boolean, prefer: boolean) =>
+    postJson<YoutubeRemapResult>(`/books/${bookId}/patches/youtube-remap`, { dry_run: dryRun, prefer_playlist: prefer }),
+  [bookId]);
 
-  const runPreview = useCallback(async () => {
+  const runPreview = useCallback(async (prefer: boolean) => {
     setBusy("preview");
     try {
-      setPreview(await postJson<YoutubeRemapResult>(`/books/${bookId}/patches/youtube-remap`, { dry_run: true }));
+      setPreview(await send(true, prefer));
     } catch (err) {
       showToast(errorText(err));
     } finally {
       setBusy(undefined);
     }
-  }, [bookId]);
+  }, [send]);
 
   useEffect(() => {
     if (!open) return;
     setPreview(undefined);
-    void runPreview();
+    setPreferPlaylist(false);
+    void runPreview(false);
   }, [open, runPreview]);
 
   const apply = async () => {
     setBusy("apply");
     try {
-      const result = await send(false);
+      const result = await send(false, preferPlaylist);
       const counts = result.counts;
       showToast(
         `Đã mapping ${counts.applied} video YouTube: ${counts.create} gắn mới, ${counts.update} cập nhật, ${counts.unchanged} giữ nguyên` +
           (counts.skip ? `, ${counts.skip} bỏ qua` : "") +
           (counts.duplicate ? ` · ${counts.duplicate} trùng slot` : "") +
           (counts.unresolved ? ` · ${counts.unresolved} chưa khớp` : "") +
+          (result.playlist.status === "error" ? " · chưa đọc được playlist" : "") +
           "."
       );
       onOpenChange(false);
@@ -540,8 +555,8 @@ function YoutubeRemapDialog({
           <DialogTitle>Mapping lại URL video YouTube theo tên video</DialogTitle>
           <DialogDescription>
             Lấy số đầu tiên trong tiêu đề video (không tính số trong tên sách) làm số patch: “PHẦN 27” gắn vào patch #27.
-            Nếu số đầu tiên viết là “Chương 27” thì dò theo khoảng chương. Không gọi YouTube API; chỉ cập nhật liên kết
-            trong DB.
+            Nếu số đầu tiên viết là “Chương 27” thì dò theo khoảng chương. Gồm cả video trong playlist của sách; chỉ cập
+            nhật liên kết trong DB, không đổi gì trên YouTube.
           </DialogDescription>
         </DialogHeader>
 
@@ -552,7 +567,37 @@ function YoutubeRemapDialog({
 
           {preview && counts && (
             <>
+              {preview.playlist.status === "error" && (
+                <div className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900" role="status">
+                  Chưa đọc được playlist: {preview.playlist.error}. Danh sách dưới đây chỉ gồm video đã đăng bằng app.
+                </div>
+              )}
+              {preview.playlist.status === "none" && (
+                <div className="rounded-md border border-border bg-muted/30 px-3 py-2 text-xs text-muted-foreground" role="status">
+                  Sách chưa chọn playlist nên chỉ dò video đã đăng bằng app. Chọn playlist ở Cấu hình → YouTube để dò đủ.
+                </div>
+              )}
+
+              {(counts.playlist_conflict > 0 || preferPlaylist) && (
+                <CheckField
+                  label={
+                    preferPlaylist
+                      ? "Ưu tiên video trong playlist"
+                      : `Ưu tiên video trong playlist (${counts.playlist_conflict} tập đang gắn video khác)`
+                  }
+                  checked={preferPlaylist}
+                  disabled={Boolean(busy)}
+                  onChange={(value) => {
+                    setPreferPlaylist(value);
+                    void runPreview(value);
+                  }}
+                />
+              )}
+
               <div className="flex flex-wrap gap-1.5 text-[11px]">
+                {preview.playlist.total > 0 && (
+                  <span className="rounded border border-border px-1.5 py-0.5">Playlist {preview.playlist.total} video</span>
+                )}
                 <span className="rounded border border-border px-1.5 py-0.5">Khớp {counts.matched}</span>
                 <span className="rounded border border-emerald-200 bg-emerald-50 px-1.5 py-0.5 text-emerald-700">
                   Gắn mới {counts.create}
@@ -615,7 +660,7 @@ function YoutubeRemapDialog({
                       </div>
                       <div className="mt-0.5 flex flex-wrap items-center gap-x-2 text-[10px] text-muted-foreground">
                         <span>khớp: {REMAP_MATCH_LABEL[item.match] || item.match}</span>
-                        <span>nguồn: {item.source === "upload" ? "youtube_uploads" : "videos cũ"}</span>
+                        <span>nguồn: {REMAP_SOURCE_LABEL[item.source]}</span>
                         {item.will_create_upload && <span>· tạo dòng upload hoàn tất</span>}
                         {item.reason && <span>· {REMAP_REASON_LABEL[item.reason] || item.reason}</span>}
                         {item.previous_youtube_video_id && item.previous_youtube_video_id !== item.youtube_video_id && (
@@ -651,7 +696,7 @@ function YoutubeRemapDialog({
                   <div className="font-medium">Chưa khớp ({preview.unresolved.length})</div>
                   <ul className="mt-1 list-disc space-y-0.5 pl-4 text-muted-foreground">
                     {preview.unresolved.map((item, idx) => (
-                      <li key={`${item.source}-${item.upload_id ?? item.video_id ?? idx}`}>
+                      <li key={`${item.source}-${item.youtube_video_id || item.video_id || idx}`}>
                         {item.title || "(không tiêu đề)"}
                         {item.youtube_video_id ? ` · ${item.youtube_video_id}` : ""} ·{" "}
                         {REMAP_UNRESOLVED_LABEL[item.reason] || item.reason}
@@ -665,7 +710,7 @@ function YoutubeRemapDialog({
         </div>
 
         <DialogFooter>
-          <Button variant="outline" disabled={Boolean(busy)} onClick={() => void runPreview()}>
+          <Button variant="outline" disabled={Boolean(busy)} onClick={() => void runPreview(preferPlaylist)}>
             {busy === "preview" ? "Đang dò..." : "Xem trước lại"}
           </Button>
           <Button disabled={Boolean(busy) || !pending} onClick={() => void apply()}>

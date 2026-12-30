@@ -31,6 +31,12 @@ def _vault_error(exc: mediavault.MediaVaultError) -> HTTPException:
     return HTTPException(502, str(exc))
 
 
+def _describe_info(info: dict) -> dict:
+    width, height = int(info.get("width") or 0), int(info.get("height") or 0)
+    return {**info, "vertical": height > width > 0,
+            "low_res": 0 < min(width, height) < LOW_RES_HEIGHT}
+
+
 # ------------------------------------------------------------- MediaVault
 
 @router.get("/api/mediavault/status")
@@ -43,16 +49,54 @@ def vault_status():
         return {"ok": False, "url": mediavault.base_url(), "error": str(exc)}
 
 
+VIDEO_SORTS = {"newest", "oldest", "published", "largest", "longest", "sharpest", "title", "least_used"}
+
+
+def _facet(items: list[dict], key: str, label: str | None = None) -> list[dict]:
+    """[{value, label, count}] của một trường, nhiều video nhất trước."""
+    found: dict[str, dict] = {}
+    for item in items:
+        value = item[key]
+        if value:
+            row = found.setdefault(value, {"value": value, "label": item[label or key] or value, "count": 0})
+            row["count"] += 1
+    return sorted(found.values(), key=lambda row: (-row["count"], row["label"]))
+
+
+def _sort_videos(items: list[dict], sort: str) -> list[dict]:
+    """Sắp xếp ổn định: bằng nhau thì giữ thứ tự mới tải trước của MediaVault."""
+    if sort == "oldest":
+        return items[::-1]
+    if sort == "title":
+        return sorted(items, key=lambda i: (not i["title"], i["title"].casefold()))
+    if sort == "least_used":
+        return sorted(items, key=lambda i: len(i["used_books"]))
+    keys = {
+        "published": lambda i: i["published_at"],
+        "largest": lambda i: i["size"],
+        "longest": lambda i: (i["info"] or {}).get("duration") or 0,
+        "sharpest": lambda i: min((i["info"] or {}).get("width") or 0, (i["info"] or {}).get("height") or 0),
+    }
+    return sorted(items, key=keys[sort], reverse=True) if sort in keys else items
+
+
 @router.get("/api/mediavault/videos")
 def vault_videos(request: Request, q: str = "", keyword: str = "", author: str = "",
-                 offset: int = 0, limit: int = 48, book_id: int | None = None):
-    """Một trang video trong Vault, kèm sách nào đã từng lấy ảnh từ video đó."""
+                 platform: str = "", usage: str = "", orientation: str = "", quality: str = "",
+                 sort: str = "newest", offset: int = 0, limit: int = 48, book_id: int | None = None):
+    """Một trang video trong Vault, kèm sách nào đã từng lấy ảnh từ video đó.
+
+    ``usage``: unused | unused_here | used_here; ``orientation``: landscape | portrait;
+    ``quality``: hd; ``sort``: xem ``VIDEO_SORTS``. Lọc và sắp xếp trên cả kho rồi mới
+    cắt trang, vì MediaVault không biết sách nào đã dùng video hay kích thước khung."""
+    if sort not in VIDEO_SORTS:
+        raise HTTPException(400, "Kiểu sắp xếp không hợp lệ")
     try:
-        page = mediavault.list_videos(q=q, keyword=keyword, author=author, offset=offset, limit=limit)
+        cards = mediavault.list_all_videos(q=q)
     except mediavault.MediaVaultError as exc:
         raise _vault_error(exc) from exc
     items = []
-    for card in page.get("items") or []:
+    for card in cards:
         siblings = card.get("siblings") or [card]
         videos = sorted((s for s in siblings if s.get("kind") == "video"),
                         key=lambda s: (s.get("ordinal") or 0, s.get("id") or 0))
@@ -62,7 +106,7 @@ def vault_videos(request: Request, q: str = "", keyword: str = "", author: str =
             "asset_id": videos[0]["id"],
             "video_asset_ids": [v["id"] for v in videos],
             "post_id": card.get("post_id"),
-            "platform": card.get("platform"),
+            "platform": card.get("platform") or "",
             "platform_post_id": card.get("platform_post_id"),
             "title": card.get("title") or "",
             "author": card.get("author") or "",
@@ -70,24 +114,47 @@ def vault_videos(request: Request, q: str = "", keyword: str = "", author: str =
             "keyword": card.get("source_keyword") or "",
             "poster_id": card.get("poster_id") or videos[0]["id"],
             "size": sum(int(v.get("size") or 0) for v in videos),
+            "published_at": int(card.get("created_at") or 0),
         })
-    post_ids = [item["post_id"] for item in items if item["post_id"] is not None]
+    facets = {"platforms": _facet(items, "platform"), "keywords": _facet(items, "keyword"),
+              "authors": _facet(items, "author_id", "author")}
+
     used: dict[int, list[dict]] = {}
-    if post_ids:
-        marks = ",".join("?" for _ in post_ids)
-        with locked_conn(request) as conn:
-            rows = conn.execute(
-                f"""SELECT DISTINCT t.source_post_id, b.id, b.title FROM thumb_pool_image t
-                      JOIN book b ON b.id = t.book_id WHERE t.source_post_id IN ({marks})""",
-                post_ids,
-            ).fetchall()
-        for row in rows:
-            used.setdefault(row["source_post_id"], []).append({"id": row["id"], "title": row["title"]})
+    with locked_conn(request) as conn:
+        rows = conn.execute(
+            """SELECT DISTINCT t.source_post_id, b.id, b.title FROM thumb_pool_image t
+                 JOIN book b ON b.id = t.book_id WHERE t.source_post_id IS NOT NULL""").fetchall()
+    for row in rows:
+        used.setdefault(row["source_post_id"], []).append({"id": row["id"], "title": row["title"]})
     for item in items:
-        books = used.get(item["post_id"], [])
-        item["used_books"] = books
-        item["used_here"] = book_id is not None and any(b["id"] == book_id for b in books)
-    return {"total": page.get("total", len(items)), "offset": offset, "items": items}
+        item["used_books"] = used.get(item["post_id"], [])
+        item["used_here"] = book_id is not None and any(b["id"] == book_id for b in item["used_books"])
+
+    if platform:
+        items = [i for i in items if i["platform"] == platform]
+    if keyword:
+        items = [i for i in items if i["keyword"] == keyword]
+    if author:
+        items = [i for i in items if i["author_id"] == author]
+    if usage == "unused":
+        items = [i for i in items if not i["used_books"]]
+    elif usage in {"unused_here", "used_here"}:
+        items = [i for i in items if i["used_here"] == (usage == "used_here")]
+
+    # Kích thước phải mở file mới biết: chỉ đọc khi cần, sau khi các bộ lọc rẻ đã chạy.
+    probe = orientation in {"landscape", "portrait"} or quality == "hd" or sort in {"longest", "sharpest"}
+    infos = mediavault.video_infos([(i["asset_id"], i["size"]) for i in items], probe=probe)
+    for item in items:
+        info = infos.get(item["asset_id"])
+        item["info"] = _describe_info(info) if info else None
+    if orientation in {"landscape", "portrait"}:
+        items = [i for i in items if i["info"] and i["info"]["vertical"] == (orientation == "portrait")]
+    if quality == "hd":
+        items = [i for i in items if i["info"] and i["info"].get("height") and not i["info"]["low_res"]]
+
+    offset, limit = max(0, offset), max(1, min(limit, 200))
+    return {"total": len(items), "offset": offset, "facets": facets,
+            "items": _sort_videos(items, sort)[offset:offset + limit]}
 
 
 @router.get("/api/mediavault/keywords")
@@ -113,9 +180,7 @@ def vault_video_info(asset_id: int):
         info = mediavault.video_info(asset_id)
     except mediavault.MediaVaultError as exc:
         raise _vault_error(exc) from exc
-    width, height = int(info.get("width") or 0), int(info.get("height") or 0)
-    return {**info, "vertical": height > width > 0,
-            "low_res": 0 < min(width, height) < LOW_RES_HEIGHT}
+    return _describe_info(info)
 
 
 # --------------------------------------------------------------- tổng quan
@@ -295,9 +360,10 @@ async def vault_generate(request: Request, book_id: int):
                                               only_missing=only_missing)
         if not targets:
             raise HTTPException(400, "Không còn tập nào cần ảnh (tập 1 luôn giữ thumbnail chính)")
-        free = conn.execute("SELECT COUNT(*) FROM thumb_pool_image WHERE book_id=? AND patch_id IS NULL",
-                            (book_id,)).fetchone()[0]
-        frame_count = vault_thumbs.frames_per_video(max(len(targets) - free // 2, 1), len(sources), multiplier)
+        # Đúng số người dùng yêu cầu (tập × hệ số), không trừ ảnh còn dư trong kho.
+        # MediaVault lấy frame_count khung cho từng video, một bài có thể có nhiều video.
+        video_count = sum(len(s["video_asset_ids"]) for s in sources)
+        frame_count = vault_thumbs.frames_per_video(len(targets), video_count, multiplier)
         run_id, run_dir = vault_thumbs.new_run_dir(book_id)
         payload = {
             "book_id": book_id, "run_id": run_id, "run_dir": str(run_dir),
@@ -313,7 +379,8 @@ async def vault_generate(request: Request, book_id: int):
         raise HTTPException(409, "Sách này đang có một lượt tạo thumbnail chạy dở")
     return JSONResponse({
         "ok": True, "job_id": job_id, "targets": len(targets), "videos": len(sources),
-        "frames_per_video": frame_count, "run_id": run_id, "uploaded_targets": uploaded,
+        "frames_per_video": frame_count, "images": frame_count * video_count,
+        "run_id": run_id, "uploaded_targets": uploaded,
         "multiplier": multiplier, "candidate_multiplier": multiplier,
     })
 

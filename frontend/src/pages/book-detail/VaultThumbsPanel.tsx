@@ -7,11 +7,14 @@ import { confirmDialog } from "@/components/ui/confirm";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { cn } from "@/lib/utils";
 import { useThumbnailEpoch, versionQuery } from "./PatchThumbnail";
-import { CheckField, fieldClass } from "./parts";
+import { CheckField, fieldClass, selectClass } from "./parts";
 import { errorText } from "./types";
 
+type VideoInfo = { width?: number; height?: number; duration?: number; vertical: boolean; low_res: boolean };
 type VaultVideo = {
   asset_id: number;
+  video_asset_ids: number[];
+  info: VideoInfo | null;
   post_id: number;
   title: string;
   author: string;
@@ -19,7 +22,6 @@ type VaultVideo = {
   used_books: Array<{ id: number; title: string }>;
   used_here: boolean;
 };
-type VideoInfo = { width?: number; height?: number; duration?: number; vertical: boolean; low_res: boolean };
 type PatchRow = {
   id: number;
   episode: number;
@@ -67,6 +69,55 @@ const PHASES: Record<string, string> = {
   youtube: "Đang cập nhật YouTube",
 };
 
+type VaultFilters = { usage: string; orientation: string; quality: string; platform: string; author: string; keyword: string };
+type Facet = { value: string; label: string; count: number };
+type VaultFacets = { platforms: Facet[]; authors: Facet[]; keywords: Facet[] };
+type SelectOption = readonly [value: string, label: string];
+
+const NO_FILTERS: VaultFilters = { usage: "", orientation: "", quality: "", platform: "", author: "", keyword: "" };
+const PLATFORMS: Record<string, string> = { dy: "Douyin", bili: "Bilibili" };
+const VAULT_SORTS: SelectOption[] = [
+  ["newest", "Mới tải trước"],
+  ["oldest", "Cũ trước"],
+  ["published", "Mới đăng trước"],
+  ["least_used", "Ít dùng trước"],
+  ["sharpest", "Nét nhất trước"],
+  ["longest", "Dài nhất trước"],
+  ["largest", "Nặng nhất trước"],
+  ["title", "Tiêu đề A–Z"],
+];
+
+/** Giữ mục đang chọn trong danh sách kể cả khi từ khoá tìm làm nó không còn video nào. */
+function facetOptions(all: string, facets: Facet[], selected: string, names: Record<string, string> = {}): SelectOption[] {
+  const options: SelectOption[] = facets.map((f) => [f.value, `${names[f.value] || f.label} (${f.count})`]);
+  if (selected && !facets.some((f) => f.value === selected)) options.push([selected, `${names[selected] || "Đang chọn"} (0)`]);
+  return [["", all], ...options];
+}
+
+function FilterSelect({ label, value, options, onChange }: {
+  label: string;
+  value: string;
+  options: SelectOption[];
+  onChange: (value: string) => void;
+}) {
+  return (
+    <select
+      className={cn(selectClass, "h-8 w-auto max-w-44 px-2 text-xs", value && "border-primary text-primary")}
+      value={value}
+      aria-label={label}
+      onChange={(event) => onChange(event.target.value)}
+    >
+      {options.map(([key, text]) => <option key={key} value={key}>{text}</option>)}
+    </select>
+  );
+}
+
+const durationText = (seconds: number) => {
+  const total = Math.round(seconds);
+  const [h, m, s] = [Math.floor(total / 3600), Math.floor((total % 3600) / 60), total % 60];
+  return `${h ? `${h}:${String(m).padStart(2, "0")}` : m}:${String(s).padStart(2, "0")}`;
+};
+
 function VaultPicker({ bookId, open, onOpenChange, onPick }: {
   bookId: string;
   open: boolean;
@@ -80,24 +131,32 @@ function VaultPicker({ bookId, open, onOpenChange, onPick }: {
   const [error, setError] = useState("");
   const [picked, setPicked] = useState<Map<number, VaultVideo>>(new Map());
   const [infos, setInfos] = useState<Record<number, VideoInfo>>({});
+  const [sort, setSort] = useState("newest");
+  const [filters, setFilters] = useState<VaultFilters>(NO_FILTERS);
+  const [facets, setFacets] = useState<VaultFacets>({ platforms: [], authors: [], keywords: [] });
   const requestId = useRef(0);
+  const filtered = Object.values(filters).some(Boolean);
+  const setFilter = (key: keyof VaultFilters, value: string) => setFilters((prev) => ({ ...prev, [key]: value }));
 
   const load = useCallback(async (q: string, offset: number) => {
     const current = ++requestId.current;
     setLoading(true);
     setError("");
     try {
-      const params = new URLSearchParams({ q, offset: String(offset), limit: String(PAGE), book_id: bookId });
-      const page = await api<{ total: number; items: VaultVideo[] }>(`/api/mediavault/videos?${params}`);
+      const params = new URLSearchParams({ q, sort, ...filters, offset: String(offset), limit: String(PAGE), book_id: bookId });
+      const page = await api<{ total: number; items: VaultVideo[]; facets: VaultFacets }>(`/api/mediavault/videos?${params}`);
       if (current !== requestId.current) return;
       setItems((prev) => (offset ? [...prev, ...page.items] : page.items));
       setTotal(page.total);
+      setFacets(page.facets);
+      const known = page.items.flatMap((video) => (video.info ? [[video.asset_id, video.info] as const] : []));
+      if (known.length) setInfos((prev) => ({ ...prev, ...Object.fromEntries(known) }));
     } catch (err) {
       if (current === requestId.current) setError(errorText(err));
     } finally {
       if (current === requestId.current) setLoading(false);
     }
-  }, [bookId]);
+  }, [bookId, sort, filters]);
 
   useEffect(() => {
     if (!open) return;
@@ -134,15 +193,56 @@ function VaultPicker({ bookId, open, onOpenChange, onPick }: {
           <DialogTitle>Chọn video từ Vault</DialogTitle>
           <DialogDescription className="sr-only">Chọn các video để lấy khung hình làm thumbnail</DialogDescription>
         </DialogHeader>
-        <div className="relative">
-          <Search className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-muted-foreground" />
-          <input
-            className={cn(fieldClass, "pl-9")}
-            value={query}
-            placeholder="Tìm tiêu đề, tác giả"
-            aria-label="Tìm video trong Vault"
-            onChange={(event) => setQuery(event.target.value)}
-          />
+        <div className="space-y-2">
+          <div className="flex gap-2">
+            <div className="relative min-w-0 flex-1">
+              <Search className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-muted-foreground" />
+              <input
+                className={cn(fieldClass, "pl-9")}
+                value={query}
+                placeholder="Tìm tiêu đề, tác giả"
+                aria-label="Tìm video trong Vault"
+                onChange={(event) => setQuery(event.target.value)}
+              />
+            </div>
+            <select
+              className={cn(selectClass, "w-40 shrink-0 sm:w-48")}
+              value={sort}
+              aria-label="Sắp xếp video"
+              onChange={(event) => setSort(event.target.value)}
+            >
+              {VAULT_SORTS.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+            </select>
+          </div>
+          <div className="flex flex-wrap items-center gap-2" role="group" aria-label="Lọc video">
+            <FilterSelect label="Mức sử dụng" value={filters.usage} onChange={(value) => setFilter("usage", value)}
+              options={[["", "Mọi video"], ["unused", "Chưa dùng ở sách nào"], ["unused_here", "Chưa dùng ở sách này"], ["used_here", "Đã dùng ở sách này"]]} />
+            <FilterSelect label="Khung hình" value={filters.orientation} onChange={(value) => setFilter("orientation", value)}
+              options={[["", "Ngang và dọc"], ["landscape", "Video ngang"], ["portrait", "Video dọc"]]} />
+            <FilterSelect label="Độ nét" value={filters.quality} onChange={(value) => setFilter("quality", value)}
+              options={[["", "Mọi độ nét"], ["hd", "Từ 720p"]]} />
+            {(facets.platforms.length > 1 || filters.platform) && (
+              <FilterSelect label="Nền tảng" value={filters.platform} onChange={(value) => setFilter("platform", value)}
+                options={facetOptions("Mọi nền tảng", facets.platforms, filters.platform, PLATFORMS)} />
+            )}
+            {(facets.authors.length > 1 || filters.author) && (
+              <FilterSelect label="Tác giả" value={filters.author} onChange={(value) => setFilter("author", value)}
+                options={facetOptions("Mọi tác giả", facets.authors, filters.author)} />
+            )}
+            {(facets.keywords.length > 0 || filters.keyword) && (
+              <FilterSelect label="Từ khoá" value={filters.keyword} onChange={(value) => setFilter("keyword", value)}
+                options={facetOptions("Mọi từ khoá", facets.keywords, filters.keyword)} />
+            )}
+            {filtered && (
+              <Button type="button" size="sm" variant="ghost" onClick={() => setFilters(NO_FILTERS)}>
+                <X className="h-3.5 w-3.5" /> Xoá lọc
+              </Button>
+            )}
+            <span className="ml-auto flex items-center gap-1.5 text-xs text-muted-foreground" role="status">
+              {loading && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+              {loading ? "Đang tải..." : !error && `${total} video`}
+            </span>
+          </div>
         </div>
         <div className="min-h-[240px] flex-1 overflow-y-auto">
           {error ? (
@@ -152,10 +252,10 @@ function VaultPicker({ bookId, open, onOpenChange, onPick }: {
             </div>
           ) : !items.length ? (
             <p className="py-12 text-center text-sm text-muted-foreground">
-              {loading ? "Đang tải..." : "Không có video nào"}
+              {loading ? "Đang tải..." : filtered || query ? "Không có video nào khớp" : "Không có video nào"}
             </p>
           ) : (
-            <div className="grid grid-cols-2 gap-3 p-0.5 sm:grid-cols-3 lg:grid-cols-4">
+            <div className={cn("grid grid-cols-2 gap-3 p-0.5 sm:grid-cols-3 lg:grid-cols-4", loading && "opacity-60")}>
               {items.map((video) => {
                 const active = picked.has(video.asset_id);
                 const info = infos[video.asset_id];
@@ -181,6 +281,11 @@ function VaultPicker({ bookId, open, onOpenChange, onPick }: {
                       {active && (
                         <span className="absolute right-1.5 top-1.5 rounded-full bg-primary p-1 text-primary-foreground">
                           <Check className="h-3 w-3" />
+                        </span>
+                      )}
+                      {Boolean(info?.duration) && (
+                        <span className="absolute bottom-1 right-1 rounded-sm bg-black/70 px-1 text-[10px] font-medium tabular-nums text-white">
+                          {durationText(info?.duration || 0)}
                         </span>
                       )}
                       <span className="absolute bottom-1 left-1 flex gap-1 text-[10px] font-medium text-white">
@@ -465,6 +570,9 @@ export function VaultThumbsPanel({ bookId, onMessage }: {
     !patch.is_first && (!onlyMissing || patch.image_id == null) && (includeUploaded || !patch.uploaded)
   ), [data, onlyMissing, includeUploaded]);
   const uploadedTargets = targets.filter((patch) => patch.uploaded).length;
+  // Cùng công thức với backend: MediaVault lấy số khung như nhau ở mỗi video.
+  const videoCount = videos.reduce((sum, video) => sum + video.video_asset_ids.length, 0);
+  const framesPerVideo = videoCount ? Math.ceil((targets.length * multiplier) / videoCount) : 0;
   const eligiblePatchCount = (data?.patches || []).filter((patch) => !patch.is_first).length;
   const needsPush = (data?.patches || []).filter((patch) => patch.needs_push);
   const allPatches = data?.patches || [];
@@ -498,14 +606,14 @@ export function VaultThumbsPanel({ bookId, onMessage }: {
     }
     setBusy("generate");
     try {
-      const result = await postJson<{ targets: number; videos: number }>(`/books/${bookId}/vault-thumbs/generate`, {
+      const result = await postJson<{ targets: number; videos: number; images: number }>(`/books/${bookId}/vault-thumbs/generate`, {
         asset_ids: videos.map((video) => video.asset_id),
         only_missing: onlyMissing,
         include_uploaded: includeUploaded,
         push_youtube: pushYoutube,
         multiplier,
       });
-      onMessage(`Đang tạo thumbnail cho ${result.targets} tập từ ${result.videos} video (ứng viên ×${multiplier}).`);
+      onMessage(`Đang lấy ${result.images} ảnh từ ${result.videos} video cho ${result.targets} tập.`);
       setVideos([]);
       await load();
     } catch (error) {
@@ -611,6 +719,11 @@ export function VaultThumbsPanel({ bookId, onMessage }: {
               <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
                 {!targets.length && noTargetsReason && (
                   <span className="text-xs text-muted-foreground" role="status">{noTargetsReason}</span>
+                )}
+                {targets.length > 0 && (
+                  <span className="text-xs text-muted-foreground" role="status">
+                    {framesPerVideo * videoCount} ảnh · {framesPerVideo} khung/video
+                  </span>
                 )}
                 <Button
                   size="sm"

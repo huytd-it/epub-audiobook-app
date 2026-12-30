@@ -11,7 +11,7 @@ from app.config import settings
 from app.patch_publishing import enqueue_patch_publish, retry_patch_publish, seed_patch_video
 from app.routes import books, patches
 from app.youtube_metadata import DEFAULT_BOOK_YOUTUBE_CONFIG, validate_book_youtube_config
-from app import patch_publishing, youtube
+from app import patch_publishing, youtube, youtube_patch_remap
 from app import upload_worker
 
 
@@ -564,3 +564,112 @@ def test_youtube_remap_first_number_wins_over_chapter_range(tmp_path):
 
     assert [(item["patch_id"], item["match"]) for item in body["items"]] == [(patch_three, "episode")]
     assert body["unresolved"][0]["reason"] == "episode_missing"
+
+
+def _playlist_book(conn, playlist_id="PLbook"):
+    """Sách 4 tập có playlist riêng; tập 1 đã đăng bằng app."""
+    book_id, patch_one = _seed(conn)
+    _set_book_title(conn, book_id, "Sách Thử")
+    conn.execute("UPDATE book SET automation_config=? WHERE id=?",
+                 (json.dumps({"youtube": {"playlist": {"mode": "existing", "playlist_id": playlist_id}}}), book_id))
+    conn.commit()
+    ids = [patch_one] + [_add_patch(conn, book_id, i, i * 10 + 1, i * 10 + 10) for i in range(1, 4)]
+    _add_upload(conn, "yt1", "Sách Thử - PHẦN 1")
+    return book_id, ids
+
+
+def _playlist_item(video_id, title, privacy="public"):
+    return {"video_id": video_id, "title": title, "description": "Mô tả thật", "playlist_id": "PLbook",
+            "privacy": privacy, "published_at": "2026-02-01T00:00:00Z"}
+
+
+def _fake_playlist(monkeypatch, items):
+    calls = []
+
+    def fetch(conn, playlist_id, **_):
+        calls.append(playlist_id)
+        if isinstance(items, Exception):
+            raise items
+        return items
+
+    monkeypatch.setattr(youtube, "get_all_playlist_items", fetch)
+    monkeypatch.setattr(youtube_patch_remap, "_playlist_cache", {})
+    return calls
+
+
+def test_youtube_remap_maps_playlist_videos_the_app_never_uploaded(tmp_path, monkeypatch):
+    conn, client = _client(tmp_path)
+    book_id, ids = _playlist_book(conn)
+    conn.execute("INSERT INTO videos (filename, title, file_path, youtube_video_id, book_id, created_at, updated_at) "
+                 "VALUES ('v.mp4', '', 'v.mp4', 'yt2', ?, '2026-01-01', '2026-01-01')", (book_id,))
+    conn.commit()
+    calls = _fake_playlist(monkeypatch, [
+        _playlist_item("yt1", "Sách Thử - PHẦN 1"),
+        _playlist_item("yt2", "[Tập 02] - Quỷ thai ngày tết"),  # không có tên sách
+        _playlist_item("yt3", "Tập 3 - Sách Thử - Chương 21-30: Mưa", privacy="unlisted"),
+        _playlist_item("yt9", "Tập 9 - Sách Thử"),
+        _playlist_item("gone", "Deleted video"),
+    ])
+    url = f"/books/{book_id}/patches/youtube-remap"
+
+    preview = client.post(url, json={"dry_run": True}).json()
+    assert [(i["patch_index"], i["youtube_video_id"], i["source"]) for i in preview["items"]] == [
+        (0, "yt1", "upload"), (1, "yt2", "playlist"), (2, "yt3", "playlist")]
+    assert preview["playlist"] == {"status": "ok", "error": None, "total": 5}
+    assert [(u["youtube_video_id"], u["reason"]) for u in preview["unresolved"]] == [("yt9", "episode_missing")]
+    assert conn.execute("SELECT COUNT(*) FROM patch_pipeline").fetchone()[0] == 0
+
+    applied = client.post(url, json={"dry_run": False}).json()
+    assert applied["counts"]["applied"] == 3
+    assert calls == ["PLbook"]  # áp dụng dùng lại danh sách vừa xem trước
+    row = conn.execute(
+        """SELECT u.* FROM patch_pipeline pp JOIN youtube_uploads u ON u.id=pp.youtube_upload_id
+            WHERE pp.patch_id=? AND pp.stage='published'""", (ids[2],)).fetchone()
+    assert (row["youtube_video_id"], row["status"], row["privacy_status"], row["playlist_id"], row["description"]) == (
+        "yt3", "done", "unlisted", "PLbook", "Mô tả thật")
+    again = client.post(url, json={"dry_run": True}).json()
+    assert again["counts"]["unchanged"] == 3 and again["counts"]["create"] == 0
+    assert again["counts"]["unresolved"] == 1  # chỉ còn yt9, không báo lại dòng cũ trống tiêu đề của yt2
+
+
+def test_youtube_remap_keeps_linked_video_unless_playlist_is_preferred(tmp_path, monkeypatch):
+    conn, client = _client(tmp_path)
+    book_id, ids = _playlist_book(conn)
+    _fake_playlist(monkeypatch, [])
+    url = f"/books/{book_id}/patches/youtube-remap"
+    client.post(url, json={"dry_run": False})
+    _fake_playlist(monkeypatch, [_playlist_item("new1", "Tập 1 - Sách Thử")])
+
+    kept = client.post(url, json={"dry_run": True}).json()
+    assert [(i["youtube_video_id"], i["status"]) for i in kept["items"]] == [("yt1", "unchanged")]
+    assert kept["counts"]["playlist_conflict"] == 1
+
+    swapped = client.post(url, json={"dry_run": False, "prefer_playlist": True}).json()
+    assert [(i["youtube_video_id"], i["previous_youtube_video_id"]) for i in swapped["items"]] == [("new1", "yt1")]
+    assert conn.execute(
+        """SELECT u.youtube_video_id FROM patch_pipeline pp JOIN youtube_uploads u ON u.id=pp.youtube_upload_id
+            WHERE pp.patch_id=?""", (ids[0],)).fetchone()[0] == "new1"
+
+
+def test_youtube_remap_reports_unreadable_playlist_and_still_uses_local_uploads(tmp_path, monkeypatch):
+    conn, client = _client(tmp_path)
+    book_id, _ = _playlist_book(conn)
+    _fake_playlist(monkeypatch, RuntimeError("HTTP 403 quotaExceeded"))
+    body = client.post(f"/books/{book_id}/patches/youtube-remap", json={"dry_run": True}).json()
+    assert body["counts"]["matched"] == 1
+    assert body["playlist"] == {"status": "error", "error": "YouTube đã hết quota hôm nay", "total": 0}
+
+
+def test_youtube_remap_shared_playlist_needs_the_book_title(tmp_path, monkeypatch):
+    conn, client = _client(tmp_path)
+    book_id, _ = _playlist_book(conn)
+    other_id, _ = _playlist_book(conn)  # cùng playlist
+    _set_book_title(conn, other_id, "Truyện Khác Hẳn")
+    _fake_playlist(monkeypatch, [
+        _playlist_item("a", "Tập 2 - Sách Thử"),
+        _playlist_item("b", "Tập 3 - Truyện Khác Hẳn"),
+        _playlist_item("c", "Tập 4 - Mưa đêm"),
+    ])
+    body = client.post(f"/books/{book_id}/patches/youtube-remap", json={"dry_run": True}).json()
+    assert [i["youtube_video_id"] for i in body["items"] if i["source"] == "playlist"] == ["a"]
+    assert [(u["youtube_video_id"], u["reason"]) for u in body["unresolved"]] == [("c", "no_book_in_title")]

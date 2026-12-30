@@ -1522,10 +1522,10 @@ async def push_youtube_descriptions(request: Request, book_id: int):
 async def remap_youtube_video_urls(request: Request, book_id: int):
     """Dò tên video YouTube đã upload và gắn lại URL video với patch tương ứng.
 
-    Body: {dry_run: bool}. dry_run chỉ trả về kế hoạch (không ghi DB, không gọi
-    YouTube API). Nguồn gồm youtube_uploads đã xong và bảng videos cũ có
-    youtube_video_id; video cũ chưa có dòng upload sẽ được tạo dòng hoàn tất khi
-    áp dụng để patch_pipeline trỏ tới và UI hiện được link YouTube.
+    Body: {dry_run: bool, prefer_playlist?: bool}. dry_run chỉ trả về kế hoạch, không
+    ghi DB. Nguồn gồm youtube_uploads đã xong, bảng videos cũ có youtube_video_id và
+    playlist YouTube của sách; video chưa có dòng upload sẽ được tạo dòng hoàn tất
+    khi áp dụng để patch_pipeline trỏ tới và UI hiện được link YouTube.
     """
     try:
         data = await request.json()
@@ -1534,12 +1534,16 @@ async def remap_youtube_video_urls(request: Request, book_id: int):
     if not isinstance(data, dict):
         raise HTTPException(400, "body phải là JSON object")
     dry_run = bool(data.get("dry_run"))
-    from app.youtube_patch_remap import remap_book_youtube_videos
+    from app.youtube_patch_remap import load_book_playlist, remap_book_youtube_videos
 
     with locked_conn(request) as conn:
         if repository.get_book(conn, book_id) is None:
             raise HTTPException(404, "book not found")
-        return remap_book_youtube_videos(conn, book_id, dry_run=dry_run)
+    playlist = await asyncio.to_thread(
+        _off_lock, request, lambda conn: load_book_playlist(conn, book_id, refresh=dry_run))
+    with locked_conn(request) as conn:
+        return remap_book_youtube_videos(conn, book_id, dry_run=dry_run, playlist=playlist,
+                                         prefer_playlist=data.get("prefer_playlist") is True)
 
 
 @router.get("/books/{book_id}/patches/{patch_id}/youtube-metadata")

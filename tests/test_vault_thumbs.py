@@ -301,3 +301,67 @@ def test_candidate_images_route_leaves_no_open_write_transaction(client, tmp_pat
     # Endpoint GET phải nhả write lock để dispatcher/worker khác không bị
     # "database is locked" trên connection dùng chung.
     assert conn.in_transaction is False
+
+
+def test_generate_asks_for_exactly_the_requested_images_despite_leftover_pool(client, tmp_path, monkeypatch):
+    """10 tập ×2 từ 2 video = 20 ảnh, dù kho của sách còn nhiều ảnh chưa dùng."""
+    conn = client.app.state.conn
+    book_id, _ = _seed(conn, tmp_path, 11)
+    _fill(conn, book_id, videos=2, frames=9)
+
+    def request(_method, path, **_):
+        asset_id = int(path.rsplit("/", 1)[1])
+        asset = {"id": asset_id, "post_id": asset_id * 2, "kind": "video", "platform_post_id": str(asset_id)}
+        return {"asset": asset, "siblings": [asset]}
+
+    monkeypatch.setattr(mediavault, "_request", request)
+    response = client.post(f"/books/{book_id}/vault-thumbs/generate", json={"asset_ids": [5, 6], "multiplier": 2})
+    assert response.status_code == 200, response.text
+    assert (response.json()["targets"], response.json()["frames_per_video"], response.json()["images"]) == (10, 10, 20)
+    assert store.list_jobs(conn, job_type="thumb_from_vault")[0].payload["frame_count"] == 10
+
+
+def test_vault_videos_filter_and_sort_across_all_pages(client, tmp_path, monkeypatch):
+    conn = client.app.state.conn
+    book_id, _ = _seed(conn, tmp_path, 3)
+    _fill(conn, book_id, videos=1, frames=1)  # sách này đã dùng bài 10
+    sizes = {100: (1920, 1080, 30), 101: (1080, 1920, 90), 102: (640, 360, 60)}
+    cards = [{"id": a, "post_id": a - 90, "kind": "video", "title": t, "platform": p, "author": f"A{u}",
+              "author_id": u, "source_keyword": "", "size": s, "created_at": s}
+             for a, t, p, u, s in ((102, "c", "dy", "u1", 5), (101, "a", "bili", "u2", 9), (100, "b", "dy", "u1", 7))]
+    probed = []
+
+    def request(_method, path, params=None, **_):
+        if path == "/api/assets":
+            start = params["offset"]
+            return {"items": cards[start:start + 2], "total": 3}  # MediaVault trả từng trang 2 bài
+        asset_id = int(path.split("/")[3])
+        probed.append(asset_id)
+        width, height, duration = sizes[asset_id]
+        return {"width": width, "height": height, "duration": duration}
+
+    monkeypatch.setattr(mediavault, "_request", request)
+    monkeypatch.setattr(mediavault, "_info_cache", {})
+
+    def ids(**params):
+        response = client.get("/api/mediavault/videos", params={"book_id": book_id, **params})
+        assert response.status_code == 200, response.text
+        return [i["asset_id"] for i in response.json()["items"]]
+
+    assert ids() == [102, 101, 100] and probed == []  # không mở file khi chưa cần
+    assert ids(sort="oldest") == [100, 101, 102]
+    assert ids(sort="title") == [101, 100, 102]
+    assert ids(sort="largest") == ids(sort="published") == [101, 100, 102]
+    assert ids(sort="least_used") == [102, 101, 100]
+    assert ids(platform="dy") == ids(author="u1") == [102, 100]
+    assert ids(usage="used_here") == [100]
+    assert ids(usage="unused_here") == ids(usage="unused") == [102, 101]
+    assert ids(orientation="portrait") == [101]
+    assert ids(orientation="landscape", quality="hd") == [100]
+    assert ids(sort="longest") == [101, 102, 100]
+    assert ids(sort="sharpest") == [101, 100, 102]
+    assert sorted(probed) == [100, 101, 102]  # mỗi video chỉ đọc một lần
+    page = client.get("/api/mediavault/videos", params={"platform": "dy", "limit": 1, "offset": 1}).json()
+    assert (page["total"], [i["asset_id"] for i in page["items"]]) == (2, [100])
+    assert page["facets"]["authors"][0] == {"value": "u1", "label": "Au1", "count": 2}
+    assert client.get("/api/mediavault/videos", params={"sort": "x"}).status_code == 400

@@ -1615,7 +1615,7 @@ def _normalize_playlist_item(item: dict, playlist_id: str | None = None) -> dict
         (thumbnails[size].get("url") for size in ("medium", "high", "default") if size in thumbnails),
         None,
     )
-    return {
+    normalized = {
         "playlist_item_id": item.get("id", ""),
         "playlist_id": snippet.get("playlistId") or playlist_id or "",
         "video_id": resource.get("videoId") or content.get("videoId") or "",
@@ -1625,6 +1625,9 @@ def _normalize_playlist_item(item: dict, playlist_id: str | None = None) -> dict
         "position": snippet.get("position", 0),
         "published_at": content.get("videoPublishedAt"),
     }
+    if "status" in item:  # only when the caller asked for that part
+        normalized["privacy"] = (item["status"] or {}).get("privacyStatus")
+    return normalized
 
 
 def _list_playlist_items_page(
@@ -1669,23 +1672,26 @@ def list_playlist_items(
     return _list_playlist_items_page(service, playlist_id, max_results=max_results, page_token=page_token)
 
 
-def _get_all_playlist_items(service, playlist_id: str, max_results: int = 50) -> list[dict]:
+def _get_all_playlist_items(service, playlist_id: str, max_results: int = 50, **page_args) -> list[dict]:
     """Page through an entire playlist, returning a flat normalized item list."""
     items = []
     page_token = None
     while True:
-        page = _list_playlist_items_page(service, playlist_id, max_results=max_results, page_token=page_token)
+        page = _list_playlist_items_page(service, playlist_id, max_results=max_results,
+                                         page_token=page_token, **page_args)
         items.extend(page["items"])
         page_token = page["next_page_token"]
         if not page_token:
             return items
 
 
-def get_all_playlist_items(conn: sqlite3.Connection, playlist_id: str) -> list[dict]:
-    """Return every item in a playlist as a flat normalized list (paginates)."""
+def get_all_playlist_items(conn: sqlite3.Connection, playlist_id: str, **page_args) -> list[dict]:
+    """Return every item in a playlist as a flat normalized list (paginates).
+
+    Pass `part` including "status" to also get each item's `privacy`."""
     _require_google_imports()
     service = get_youtube_service(conn)
-    return _get_all_playlist_items(service, playlist_id)
+    return _get_all_playlist_items(service, playlist_id, **page_args)
 
 
 def _find_playlist_item(service, playlist_id: str, video_id: str) -> dict | None:

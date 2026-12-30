@@ -6,6 +6,7 @@ lấy từ envelope ``{"ok": false, "error": {"message": ...}}`` của MediaVaul
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import httpx
@@ -75,9 +76,42 @@ def keywords() -> list[dict]:
     return _request("GET", "/api/keywords") or []
 
 
+def list_all_videos(*, q: str = "") -> list[dict]:
+    """Mọi bài có video khớp ``q``, mới tải trước (gộp các trang của MediaVault)."""
+    cards: list[dict] = []
+    while True:
+        page = list_videos(q=q, offset=len(cards), limit=200)
+        items = page.get("items") or []
+        cards.extend(items)
+        if not items or len(cards) >= int(page.get("total") or 0):
+            return cards
+
+
 def video_info(asset_id: int) -> dict:
     """{duration, fps, width, height} của một video."""
     return _request("GET", f"/api/assets/{int(asset_id)}/video-info", timeout=30.0)
+
+
+# (asset_id, dung lượng) -> video_info; tải lại bản khác thì dung lượng đổi nên đọc lại.
+_info_cache: dict[tuple[int, int], dict] = {}
+
+
+def video_infos(assets: list[tuple[int, int]], *, probe: bool) -> dict[int, dict]:
+    """{asset_id: video_info} cho các cặp (asset_id, dung lượng).
+
+    ``probe=False`` chỉ trả những video đã đọc trước đó. Video không đọc được thì
+    vắng mặt trong kết quả và được thử lại ở lần sau."""
+    missing = [key for key in assets if key not in _info_cache]
+    if probe and missing:
+        def read(key: tuple[int, int]) -> None:
+            try:
+                _info_cache[key] = video_info(key[0])
+            except MediaVaultError:
+                pass
+
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            list(pool.map(read, missing))
+    return {key[0]: _info_cache[key] for key in assets if key in _info_cache}
 
 
 def fetch_image(path: str, params: dict | None = None) -> tuple[bytes, str]:

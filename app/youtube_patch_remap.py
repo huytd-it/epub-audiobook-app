@@ -5,6 +5,8 @@ Nguồn ứng viên gồm:
 - Bảng `videos` cũ (có `youtube_video_id`), kể cả video chưa có dòng
   `youtube_uploads`. Khi áp dụng, một dòng `youtube_uploads` hoàn tất sẽ được
   tạo để `patch_pipeline` trỏ tới và UI hiển thị được link YouTube.
+- Video trong playlist YouTube của sách mà app chưa biết (đăng tay, đăng từ máy
+  khác...). Playlist do ``load_book_playlist`` đọc trước, ngoài db_lock.
 
 Cách dò tên video:
 - Chuẩn hoá tên sách (bỏ dấu tiếng Việt, không phân biệt hoa thường, bỏ dấu
@@ -24,6 +26,7 @@ import json
 import logging
 import re
 import sqlite3
+import time
 import unicodedata
 from collections import defaultdict
 from datetime import datetime, timezone
@@ -39,6 +42,8 @@ _CHAPTER_RE = re.compile(
     re.IGNORECASE,
 )
 _VALID_PRIVACY = {"private", "unlisted", "public"}
+# Tiêu đề YouTube trả về cho video đã xoá / bị ẩn trong playlist.
+_UNAVAILABLE_TITLES = {"Deleted video", "Private video"}
 _ACTIVE_UPLOAD_STATUSES = {"claiming", "queued", "pending", "uploading"}
 # Các stage pipeline chưa kết thúc (hoặc đang lỗi chờ xử lý): không ghi đè
 # mapping khi pipeline đang dở. Chỉ 'published' / 'cancelled' mới được remap.
@@ -312,11 +317,115 @@ def _default_youtube_account_id(conn: sqlite3.Connection) -> int | None:
     return int(row["id"]) if row else None
 
 
+_PLAYLIST_CACHE_SECONDS = 600
+_playlist_cache: dict[tuple[int | None, str], tuple[float, list[dict]]] = {}
+
+
+def _book_playlists(conn: sqlite3.Connection, book) -> dict[str, bool]:
+    """{playlist_id: chỉ dành cho sách này}. Playlist dùng chung nhiều sách thì tiêu
+    đề phải có tên sách mới được nhận; playlist riêng thì không cần."""
+    from app.production_defaults import get_effective_youtube_config, get_group_mode, parse_book_config
+
+    config = get_effective_youtube_config(conn, book)
+    configured = str((config.get("playlist") or {}).get("playlist_id") or "").strip()
+    inherited = get_group_mode(parse_book_config(book), "youtube", book=book) == "inherit"
+    ids = [configured] if configured else []
+    ids += [str(row["playlist_id"]).strip() for row in conn.execute(
+        "SELECT playlist_id FROM youtube_playlist_map WHERE book_id=? ORDER BY id", (book.id,))]
+    result: dict[str, bool] = {}
+    for playlist_id in dict.fromkeys(i for i in ids if i):
+        shared = conn.execute(
+            """SELECT 1 FROM book b WHERE b.id<>? AND (instr(coalesce(b.automation_config, ''), ?) > 0
+                  OR EXISTS (SELECT 1 FROM youtube_playlist_map m WHERE m.book_id=b.id AND m.playlist_id=?))
+                LIMIT 1""",
+            (book.id, f'"{playlist_id}"', playlist_id),
+        ).fetchone()
+        result[playlist_id] = shared is None and not (inherited and playlist_id == configured)
+    return result
+
+
+def load_book_playlist(conn: sqlite3.Connection, book_id: int, *, refresh: bool = True) -> dict:
+    """Đọc video trong (các) playlist của sách từ YouTube, 1 quota mỗi 50 video.
+
+    Gọi mạng nên phải chạy ngoài db_lock. Không bao giờ raise vì lỗi YouTube: remap vẫn
+    chạy được với dữ liệu trong DB, ``status``/``error`` cho người dùng biết là thiếu.
+    ``refresh=False`` dùng lại kết quả vừa đọc (bấm áp dụng ngay sau khi xem trước)."""
+    from app import youtube
+
+    result: dict = {"status": "none", "error": None, "items": [], "account_id": None}
+    book = repository.get_book(conn, book_id)
+    playlists = _book_playlists(conn, book) if book is not None else {}
+    if not playlists:
+        return result
+    errors: list[Exception] = []
+    seen: set[str] = set()
+    with youtube.use_book_account(conn, book_id):
+        account_id = youtube.active_account_id()
+        for playlist_id, dedicated in playlists.items():
+            key = (account_id, playlist_id)
+            cached = _playlist_cache.get(key)
+            if refresh or cached is None or time.monotonic() - cached[0] > _PLAYLIST_CACHE_SECONDS:
+                try:
+                    rows = youtube.get_all_playlist_items(conn, playlist_id, part="snippet,contentDetails,status")
+                except Exception as exc:  # noqa: BLE001 - quota/mất kết nối: vẫn mapping bằng DB
+                    logger.warning("không đọc được playlist %s của sách %s: %s", playlist_id, book_id, exc)
+                    errors.append(exc)
+                    continue
+                cached = _playlist_cache[key] = (time.monotonic(), rows)
+            for row in cached[1]:
+                video_id = str(row.get("video_id") or "").strip()
+                if video_id and video_id not in seen:
+                    seen.add(video_id)
+                    result["items"].append({**row, "video_id": video_id, "dedicated": dedicated})
+    result["account_id"] = account_id
+    result["status"] = "error" if errors else "ok"
+    if errors:
+        text = str(errors[0])
+        if "quota" in text.lower():
+            text = "YouTube đã hết quota hôm nay"
+        elif "not connected" in text.lower():
+            text = "chưa kết nối kênh YouTube"
+        result["error"] = text[:300]
+    return result
+
+
+def _playlist_title_owner(books: list[dict], book_id: int, title: str, dedicated: bool) -> bool | None:
+    """Video trong playlist có thuộc sách không: True/False, None = không rõ."""
+    nt = _norm(title)
+    own = next((b for b in books if b["id"] == book_id), None)
+    if own and own["norm"] and (own["norm"] in nt or own["compact"] in nt.replace(" ", "")):
+        return True
+    detected, how = _detect_book(books, title)
+    if detected is not None and detected["id"] == book_id:
+        return True
+    if detected is not None and (how == "exact" or not dedicated):
+        return False
+    return True if dedicated else None
+
+
+def _playlist_as_legacy(item: dict, legacy: dict | None) -> dict:
+    """Video playlist dưới dạng dòng bảng ``videos`` để dùng chung đường ghi của video cũ."""
+    published = str(item.get("published_at") or "").replace("Z", "+00:00") or None
+    return {
+        "id": (legacy or {}).get("id"),
+        "file_path": (legacy or {}).get("file_path") or "",
+        "tags": (legacy or {}).get("tags"),
+        "title": str(item.get("title") or "").strip(),
+        "description": str(item.get("description") or ""),
+        "privacy": item.get("privacy"),
+        "created_at": published,
+        "updated_at": published,
+        "playlist_id": item.get("playlist_id") or None,
+        "from_playlist": True,
+    }
+
+
 def _public_item(item: dict) -> dict:
     return {key: value for key, value in item.items() if not key.startswith("_")}
 
 
-def _build_plan(conn: sqlite3.Connection, book, book_id: int) -> dict:
+def _build_plan(conn: sqlite3.Connection, book, book_id: int, *, playlist: dict | None = None,
+                prefer_playlist: bool = False) -> dict:
     patch_rows = [dict(row) for row in conn.execute(
         "SELECT * FROM patch WHERE book_id=? ORDER BY patch_index", (book_id,)
     )]
@@ -526,6 +635,59 @@ def _build_plan(conn: sqlite3.Connection, book, book_id: int) -> dict:
             }
             candidates_by_patch[patch_id].append(candidate)
 
+    # 2b) Video trong playlist của sách mà hai nguồn trên chưa khớp được.
+    playlist_items = (playlist or {}).get("items") or []
+    playlist_yt = {item["video_id"] for item in playlist_items}
+    matched_yt = {c["youtube_video_id"] for rows in candidates_by_patch.values() for c in rows}
+    for item in playlist_items:
+        yt_id = item["video_id"]
+        title = str(item.get("title") or "").strip()
+        if yt_id in matched_yt or title in _UNAVAILABLE_TITLES:
+            continue
+        existing_upload = upload_by_yt.get(yt_id)
+        owner = pipeline_owner.get(int(existing_upload["id"])) if existing_upload else None
+        # Bản ghi trong DB không khớp được thì xét lại bằng tiêu đề thật trên YouTube.
+        unresolved[:] = [u for u in unresolved if u["youtube_video_id"] != yt_id]
+        owned = _playlist_title_owner(books, book_id, title, bool(item.get("dedicated")))
+        patch = None
+        if owned is False:
+            if not item.get("dedicated"):
+                continue  # playlist chung: video của sách khác là bình thường
+            match = "title_other_book"
+        elif owned is None:
+            match = "no_book_in_title"
+        elif yt_id in claimed_by_other_book:
+            match = "youtube_id_other_book"
+        else:
+            patch, match = _detect_patch(patches_by_index, patch_ranges, title, book.title)
+            if patch is not None and owner is not None and owner != int(patch["id"]):
+                patch, match = None, "already_linked_other_patch"
+        if patch is None:
+            _add_unresolved("playlist", title=title, youtube_video_id=yt_id, reason=match,
+                            upload_id=existing_upload["id"] if existing_upload else None)
+            continue
+        legacy = _playlist_as_legacy(item, (legacy_by_yt.get(yt_id) or [None])[0])
+        candidates_by_patch[int(patch["id"])].append({
+            "patch_id": int(patch["id"]),
+            "patch": patch,
+            "youtube_video_id": yt_id,
+            "title": title,
+            "source": "playlist",
+            "source_id": existing_upload["id"] if existing_upload else legacy["id"],
+            "match": match,
+            "upload": existing_upload,
+            "upload_id": int(existing_upload["id"]) if existing_upload else None,
+            "legacy": legacy,
+            "video_id": (existing_upload or {}).get("video_id") or legacy["id"],
+            "video_path": (existing_upload or {}).get("video_path") or legacy["file_path"],
+            "uploaded_at": legacy["updated_at"],
+        })
+
+    # Dòng cũ trống tiêu đề không còn là lỗi khi chính video đó đã khớp qua nguồn khác.
+    matched_yt = {c["youtube_video_id"] for rows in candidates_by_patch.values() for c in rows}
+    unresolved[:] = [u for u in unresolved
+                     if u["reason"] != "missing_title" or u["youtube_video_id"] not in matched_yt]
+
     # 3) Một YouTube ID không được gắn cho 2 patch khác nhau.
     yt_to_patches: dict[str, set[int]] = defaultdict(set)
     for patch_id, candidates in candidates_by_patch.items():
@@ -568,8 +730,11 @@ def _build_plan(conn: sqlite3.Connection, book, book_id: int) -> dict:
                 (existing_upload_id is not None and candidate.get("upload_id") == existing_upload_id)
                 or (existing_yt and candidate["youtube_video_id"] == existing_yt)
             )
+            in_playlist = candidate["youtube_video_id"] in playlist_yt
             return (
+                1 if prefer_playlist and in_playlist else 0,
                 1 if linked else 0,
+                1 if in_playlist else 0,
                 _timestamp(candidate.get("uploaded_at")),
                 1 if candidate["source"] == "upload" else 0,
                 candidate.get("upload_id") or candidate.get("video_id") or 0,
@@ -587,6 +752,8 @@ def _build_plan(conn: sqlite3.Connection, book, book_id: int) -> dict:
                 "source_id": loser["source_id"],
                 "kept_youtube_video_id": winner["youtube_video_id"],
                 "reason": "duplicate_patch_slot",
+                "playlist_conflict": loser["youtube_video_id"] in playlist_yt
+                and winner["youtube_video_id"] not in playlist_yt,
             })
 
         same_as_current = bool(
@@ -679,10 +846,10 @@ def _existing_thumbnail_path(book, patch_obj, pipeline_row: dict | None) -> str 
     return None
 
 
-def _apply_plan(conn: sqlite3.Connection, book, plan: dict) -> None:
+def _apply_plan(conn: sqlite3.Connection, book, plan: dict, *, playlist_account_id: int | None = None) -> None:
     now = _now()
     items = plan["items"]
-    account_id = _default_youtube_account_id(conn)
+    default_account_id = _default_youtube_account_id(conn)
     try:
         for item in items:
             patch_obj = repository.get_patch(conn, int(item["patch_id"]))
@@ -726,7 +893,7 @@ def _apply_plan(conn: sqlite3.Connection, book, plan: dict) -> None:
                         "UPDATE youtube_uploads SET metadata_snapshot=? WHERE id=?",
                         (snapshot_text, upload_id),
                     )
-                if not upload_row.get("video_id") and legacy_row:
+                if not upload_row.get("video_id") and legacy_row and legacy_row.get("id"):
                     conn.execute(
                         "UPDATE youtube_uploads SET video_id=? WHERE id=? AND video_id IS NULL",
                         (legacy_row["id"], upload_id),
@@ -736,7 +903,11 @@ def _apply_plan(conn: sqlite3.Connection, book, plan: dict) -> None:
                 title = str(legacy.get("title") or "").strip() or str(snapshot.get("title") or "").strip()
                 if not title:
                     title = f"{book.title} - PHẦN {patch_obj.patch_index + 1}"
-                description = str(legacy.get("description") or "").strip() or str(snapshot.get("description") or "")
+                # Mô tả từ playlist là mô tả thật trên YouTube, kể cả khi trống.
+                description = str(legacy.get("description") or "").strip()
+                if not description and not legacy.get("from_playlist"):
+                    description = str(snapshot.get("description") or "")
+                account_id = (playlist_account_id if legacy.get("from_playlist") else None) or default_account_id
                 tags_list = _parse_tags(legacy.get("tags")) or _parse_tags(snapshot.get("tags"))
                 privacy = legacy.get("privacy")
                 if privacy not in _VALID_PRIVACY:
@@ -754,14 +925,14 @@ def _apply_plan(conn: sqlite3.Connection, book, plan: dict) -> None:
                             privacy_status, status, uploaded_at, created_at, video_id,
                             thumbnail_status, playlist_status, metadata_snapshot,
                             validation_status, validated_at, render_source_type,
-                            render_source_id, account_id)
+                            render_source_id, account_id, playlist_id)
                        VALUES (?, ?, ?, ?, ?, ?, 'done', ?, ?, ?, 'done', 'done', ?,
-                               'valid', ?, 'patch', ?, ?)""",
+                               'valid', ?, 'patch', ?, ?, ?)""",
                     (
                         legacy.get("file_path") or "", item["youtube_video_id"], title,
                         description, json.dumps(tags_list, ensure_ascii=False), privacy,
                         uploaded_at, created_at, legacy.get("id"), snapshot_text,
-                        uploaded_at, item["patch_id"], account_id,
+                        uploaded_at, item["patch_id"], account_id, legacy.get("playlist_id"),
                     ),
                 )
                 upload_id = int(cur.lastrowid)
@@ -827,14 +998,19 @@ def _apply_plan(conn: sqlite3.Connection, book, plan: dict) -> None:
 
 def remap_book_youtube_videos(
     conn: sqlite3.Connection, book_id: int, *, dry_run: bool = False,
+    playlist: dict | None = None, prefer_playlist: bool = False,
 ) -> dict:
-    """Dò và (nếu không dry_run) ghi lại mapping YouTube -> patch cho một sách."""
+    """Dò và (nếu không dry_run) ghi lại mapping YouTube -> patch cho một sách.
+
+    ``playlist`` là kết quả ``load_book_playlist``. ``prefer_playlist``: tập đang gắn
+    một video không nằm trong playlist thì đổi sang video của playlist."""
     book = repository.get_book(conn, book_id)
     if book is None:
         raise ValueError(f"book {book_id} not found")
-    plan = _build_plan(conn, book, book_id)
+    playlist = playlist or {"status": "none", "error": None, "items": [], "account_id": None}
+    plan = _build_plan(conn, book, book_id, playlist=playlist, prefer_playlist=prefer_playlist)
     if not dry_run:
-        _apply_plan(conn, book, plan)
+        _apply_plan(conn, book, plan, playlist_account_id=playlist["account_id"])
     items = [_public_item(item) for item in plan["items"]]
     counts = {
         status: sum(1 for item in items if item["status"] == status)
@@ -845,9 +1021,11 @@ def remap_book_youtube_videos(
     counts["matched"] = len(items)
     counts["duplicate"] = len(plan["duplicates"])
     counts["unresolved"] = len(plan["unresolved"])
+    counts["playlist_conflict"] = len({d["patch_id"] for d in plan["duplicates"] if d["playlist_conflict"]})
     return {
         "book_id": book_id,
         "dry_run": bool(dry_run),
+        "playlist": {"status": playlist["status"], "error": playlist["error"], "total": len(playlist["items"])},
         "counts": counts,
         "items": items,
         "duplicates": plan["duplicates"],
